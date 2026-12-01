@@ -134,7 +134,9 @@ Do not escalate on failure; `relay.py` owns escalation.
 `relay.py` implements the convention from RIV-3:
 
 - River's new comments, and edits to them. Comments containing `Δ Delta` are
-  agent posts and are skipped.
+  agent posts and are skipped. **Known gap:** agents stopped signing posts on 2026-12-01 (direction from the CEO, no replacement
+  marker), so only older agent posts carry `Δ Delta`. Newer agent posts look like River's to this
+  script until another agent-post signal replaces it. Keep the deacon paused until then.
 - Description checkbox ticks, only while `needs-river` is set, after two runs
   read the same text, as a list of the boxes that flipped.
 - `needs-river` removed with no River comment relayed since it was set.

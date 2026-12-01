@@ -61,8 +61,6 @@ AGENT_LABEL_ID = "8360f084-000f-4827-8ffa-49b1cbaebada"
 SLACK_LABEL_ID = "ff6aa6d3-cfa0-4257-b345-5621dd29d0c6"
 REPLY_HANDLE = "@phagey"
 RIVER_EMAIL = "river@arcade.dev"
-# riv-relay skips any Linear post containing "Δ Delta", so every post is signed.
-SIGNATURE = "~ Δ Delta, downstream of River"
 
 FILED_KINDS = {"ask", "fyi", "optional"}
 TITLE_PREFIX = {"ask": "", "fyi": "FYI: ", "optional": "Optional: "}
@@ -202,8 +200,6 @@ def issue_description(item: dict) -> str:
             *refs_lines(item),
             "",
             reply_verbs(),
-            "",
-            SIGNATURE,
         ]
     )
 
@@ -219,8 +215,6 @@ def thread_update(item: dict) -> str:
             "",
             *suggested_reply_lines(item),
             reply_verbs(),
-            "",
-            SIGNATURE,
         ]
     )
 
@@ -234,8 +228,6 @@ def relayed_answer(item: dict) -> str:
             *quote,
             "",
             f"**Summary:** {item['summary']}",
-            "",
-            SIGNATURE,
         ]
     )
 

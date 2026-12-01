@@ -83,7 +83,5 @@ line.
    one comment, `edited: <what changed>`, because Linear doesn't notify on edits. A
    correction never creates a new ask or a second copy of an old one.
 
-Agents sign their posts using the conventions they already follow (e.g.
-`~ Δ Delta, downstream of River`), so a reader can tell agent posts from River's own.
-Where you can, name the agent in the signature (e.g. `~ gigi, Δ Delta, downstream of
-River`), so River can tell which agent wrote it.
+Agents don't sign their posts. The agent signature was retired on 2026-12-01, by direction from
+the CEO, with no replacement marker. Older posts may still carry it; leave them as they are.

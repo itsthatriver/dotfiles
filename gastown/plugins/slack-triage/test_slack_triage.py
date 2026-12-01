@@ -157,7 +157,7 @@ class SlackTriageTest(unittest.TestCase):
         self.assertEqual(self.state()["threads"], {})
         self.assertEqual(self.state()["window_start"], "2026-10-30T03:00:00Z")
 
-    def test_ask_files_a_signed_todo_issue_for_river(self):
+    def test_ask_files_an_unsigned_todo_issue_for_river(self):
         self.deliver_for_real()
         self.assertEqual(
             self.run_once([ask()]),
@@ -179,7 +179,8 @@ class SlackTriageTest(unittest.TestCase):
             "`@phagey send`",
         ):
             self.assertIn(part, body)
-        self.assertTrue(body.endswith("~ Δ Delta, downstream of River"))
+        # Agents stopped signing posts on 2026-12-01.
+        self.assertNotIn("Delta", body)
 
     def test_fyi_and_optional_titles_get_their_prefix_once(self):
         self.deliver_for_real()

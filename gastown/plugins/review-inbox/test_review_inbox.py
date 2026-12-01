@@ -276,7 +276,9 @@ class NewRequests(ReviewInboxTest):
             self.assertIn(expected, description)
         self.assertNotIn("Third line", description)
         self.assertNotIn("Closes", description)
-        self.assertTrue(description.endswith("~ Δ Delta, downstream of River"))
+        # Agents stopped signing posts on 2026-12-01: the description ends at the PR line.
+        self.assertNotIn("Delta", description)
+        self.assertTrue(description.endswith("PR: ArcadeAI/monorepo#5766"))
         self.assertEqual(self.record()["riv"], "RIV-12")
 
     def test_the_summary_skips_template_lines_and_marks_truncation(self):
@@ -369,7 +371,7 @@ class Transitions(ReviewInboxTest):
         comment, change = (call["inputs"] for call in self.linear)
         self.assertEqual(comment["issue"], "RIV-12")
         self.assertIn(phrase, comment["body"])
-        self.assertTrue(comment["body"].endswith("~ Δ Delta, downstream of River"))
+        self.assertNotIn("Delta", comment["body"])
         self.assertEqual(change, {"issue_id": "RIV-12", **update})
 
     def test_a_withdrawn_request_comments_then_moves_to_done(self):

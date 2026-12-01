@@ -60,8 +60,9 @@ FEEDS = ("plt", "handle")
 # body_contains filter match it the same way.
 HANDLE = "phagey:"
 # Agents post under River's account, so authorship can't separate them from
-# River. Every agent post is signed; Linear stores the leading "~" escaped
-# ("\~ Δ Delta"), which this substring covers too.
+# River. Until 2026-12-01 every agent post was signed with this marker (Linear
+# stores the leading "~" escaped, which the substring covers). Agents stopped
+# signing then, so this only recognizes older posts.
 AGENT_SIGNATURE = "Δ Delta"
 # riv-relay already relays River's comments on these teams.
 RELAYED_TEAMS = ("RIV",)
