@@ -129,8 +129,8 @@ Do not escalate on failure; `review_inbox.py` owns escalation.
   Done.
 - **New commits after River's review, or River asked again:** a comment, then
   `needs-river` again.
-- **Signed:** every description and comment ends `~ Δ Delta, downstream of
-  River`, so riv-relay skips them.
+- **Unsigned:** since 2026-12-01 descriptions and comments carry no agent
+  signature, so riv-relay can't tell them from River's (see its known gap).
 - **Failures:** a call that fails is retried next run, skipping calls that
   already succeeded. The 5th failed run in a row makes one `gt escalate`,
   fingerprint `review-inbox`.

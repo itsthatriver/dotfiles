@@ -58,8 +58,6 @@ TODO_STATE = "Todo"
 DONE_STATE = "Done"
 NEEDS_RIVER_LABEL_ID = "66b00900-266c-4e29-986a-8498b980185b"
 RIVER_EMAIL = "river@arcade.dev"
-# riv-relay skips any Linear post containing "Δ Delta", so every post is signed.
-SIGNATURE = "~ Δ Delta, downstream of River"
 REVIEW_DISPATCHER = "monorepo/crew/gigi"
 RECONCILER = "monorepo/crew/phagey"
 LARGE_PR_LINES = 500
@@ -318,8 +316,6 @@ def issue_description(pr: dict) -> str:
             *(f"> {line}" for line in summary_lines(pr["body"])),
             "",
             f"PR: {pr['key']}",
-            "",
-            SIGNATURE,
         ]
     )
 
@@ -354,7 +350,7 @@ def calls_for(event: str, record: dict | None, pr: dict | None) -> list[dict]:
         {
             "step": "comment",
             "tool_name": "Linear.AddComment",
-            "inputs": {"issue": riv, "body": f"{text}\n\n{SIGNATURE}"},
+            "inputs": {"issue": riv, "body": text},
         },
         {"step": "update", "tool_name": "Linear.UpdateIssue", "inputs": update},
     ]

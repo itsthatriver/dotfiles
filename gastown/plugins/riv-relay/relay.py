@@ -51,7 +51,10 @@ GT = os.environ.get("RIV_RELAY_GT", "gt")
 TOWN = Path(os.environ.get("RIV_RELAY_TOWN", Path.home() / "gt"))
 
 # Agents post to Linear as River's user, so authorship can't separate them from
-# River. Every agent post is signed; Linear stores the leading "~" escaped.
+# River. Until 2026-12-01 every agent post was signed with this marker (Linear
+# stores the leading "~" escaped). Agents stopped signing then, by direction
+# from the CEO, so this only recognizes older posts: newer agent posts look like
+# River's until another signal replaces it.
 AGENT_SIGNATURE = "Δ Delta"
 NEEDS_RIVER = "needs-river"
 TERMINAL_STATE_TYPES = {"completed", "canceled"}

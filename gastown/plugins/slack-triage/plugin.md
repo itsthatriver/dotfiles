@@ -213,8 +213,8 @@ row.
 ## What happens next (reference)
 
 - Issues are Todo, assigned to River, labelled `needs-river`,
-  `agent:phagey` and `slack`, and signed `~ Δ Delta, downstream of River` so riv-relay
-  skips them.
+  `agent:phagey` and `slack`. Since 2026-12-01 they carry no agent signature, so
+  riv-relay can't tell them from River's posts (see its known gap).
 - River answers on the issue: `@phagey send`, `@phagey send: <text>`,
   `@phagey done` / `drop`, or a free-form ask. riv-relay routes her reply to
   phagey, who acts on it. phagey posts to Slack only the exact text she

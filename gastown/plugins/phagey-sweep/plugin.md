@@ -145,6 +145,10 @@ River's email is read at run time from `git -C ~/dotfiles config user.email`
 (or `PHAGEY_SWEEP_RIVER_EMAIL`). Comments signed `Δ Delta` are agent posts and
 are skipped, because agents post under River's account.
 
+**Known gap:** agents stopped signing posts on 2026-12-01 (direction from the CEO, no replacement
+marker), so only older agent posts carry `Δ Delta`. Newer agent posts look like River's to this
+script until another agent-post signal replaces it. Keep the deacon paused until then.
+
 A health problem is mailed when it first appears and again after 6 hours if it
 persists, so a stuck problem doesn't mail every 30 minutes. A comment or mention
 is mailed once.
