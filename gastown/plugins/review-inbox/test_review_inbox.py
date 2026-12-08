@@ -10,11 +10,14 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 RIVER = "itsthatriver"
 KEY = "ArcadeAI/monorepo#5766"
 NEEDS_RIVER = "needs-river"
+GIGI = "monorepo/crew/gigi"
+PHAGEY = "monorepo/crew/phagey"
 RIVER_LINEAR_ID = "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"
 
 FAKE_GH = textwrap.dedent(
@@ -225,7 +228,7 @@ class ReviewInboxTest(unittest.TestCase):
     def tools(self):
         return [call["tool_name"] for call in self.linear]
 
-    def mails(self):
+    def mails(self, to=None, subject=None):
         calls = self.gt_home / "calls.jsonl"
         if not calls.exists():
             return []
@@ -233,6 +236,8 @@ class ReviewInboxTest(unittest.TestCase):
             call
             for call in map(json.loads, calls.read_text().splitlines())
             if call["args"][:2] == ["mail", "send"]
+            and (to is None or call["args"][2] == to)
+            and (subject is None or call["args"][4].startswith(subject))
         ]
 
     def gt_calls(self):
@@ -265,6 +270,7 @@ class NewRequests(ReviewInboxTest):
                 "state": "Todo",
                 "labels": [NEEDS_RIVER],
                 "assignee": RIVER_LINEAR_ID,
+                "priority": 2,
             },
         )
         description = inputs["description"]
@@ -326,46 +332,245 @@ class NewRequests(ReviewInboxTest):
         self.assertEqual(len(gh_calls), 1)
 
 
-class PreliminaryReviewMail(ReviewInboxTest):
-    def mail_for(self, **kwargs):
+class NoPreliminaryReviewMail(ReviewInboxTest):
+    """phagey's pre-review covers every request, so large and risky PRs no longer
+    also cost gigi a polecat slot."""
+
+    def mails_after(self, **kwargs):
         self.deliver_for_real()
         self.github(pull(**kwargs))
         self.run_once()
         return self.mails()
 
-    def test_over_500_changed_lines_mails_gigi_with_both_links(self):
-        mails = self.mail_for(additions=400, deletions=101)
-        self.assertEqual(len(mails), 1)
-        self.assertEqual(mails[0]["args"][2], "monorepo/crew/gigi")
-        self.assertIn(
-            "https://github.com/ArcadeAI/monorepo/pull/5766", mails[0]["stdin"]
+    def test_a_large_pr_mails_only_phagey(self):
+        mails = self.mails_after(additions=400, deletions=101)
+        self.assertEqual([m["args"][2] for m in mails], [PHAGEY])
+
+    def test_a_risk_high_pr_mails_only_phagey_and_names_the_label(self):
+        mails = self.mails_after(labels=("risk:high",))
+        self.assertEqual([m["args"][2] for m in mails], [PHAGEY])
+        self.assertIn("risk:high", mails[0]["stdin"])
+
+    def test_a_record_that_still_holds_a_pending_gigi_mail_sends_none(self):
+        self.tracked(pull())
+        state = self.state()
+        state["prs"][KEY].update(mail="pending", heavy_reason="501 changed lines")
+        (self.home / "state.json").write_text(json.dumps(state))
+        self.github(pull(requested=False, reviews=[review("r1")]))
+        self.run_once()
+        self.assertEqual(self.mails(to=GIGI), [])
+
+
+class PreReview(ReviewInboxTest):
+    """phagey pre-reviews every request: it is mailed once per request, per push and
+    per re-request, and again if no pre-review is recorded 3 hours later."""
+
+    def requests(self):
+        return self.mails(to=PHAGEY, subject="pre-review: ")
+
+    def overdue(self):
+        return self.mails(to=PHAGEY, subject="pre-review overdue: ")
+
+    def at(self, stamp):
+        return mock.patch.object(self.inbox, "now", return_value=stamp)
+
+    def reviewed_then(self, **later):
+        """River reviewed at h1; then the PR changes as later says."""
+        self.tracked(pull())
+        self.github(pull(requested=False, reviews=[review("r1", commit="h1")]))
+        self.run_once()
+        self.mails_before = len(self.requests())
+        self.github(pull(**later))
+        self.run_once()
+
+    def test_a_new_request_mails_phagey_what_to_pre_review(self):
+        self.deliver_for_real()
+        self.github(pull(labels=("risk:medium", "app:engine")))
+        self.run_once()
+        [mail] = self.requests()
+        self.assertEqual(
+            mail["args"][4], "pre-review: ArcadeAI/monorepo#5766 RIV-12 head h1"
         )
-        self.assertIn("https://linear.app/arcadedev/issue/RIV-12", mails[0]["stdin"])
-        self.assertIn("501 changed lines", mails[0]["stdin"])
+        body = mail["stdin"]
+        for expected in (
+            "https://github.com/ArcadeAI/monorepo/pull/5766",
+            "feat(engine): central multi-profile status read",
+            "@byrro",
+            "RIV=RIV-12",
+            "HEAD=h1",
+            "risk:medium",
+        ):
+            self.assertIn(expected, body)
+        self.assertNotIn("app:engine", body)
+        self.assertNotIn("SINCE", body)
 
-    def test_exactly_500_changed_lines_sends_no_mail(self):
-        self.assertEqual(self.mail_for(additions=400, deletions=100), [])
+    def test_a_request_without_a_risk_or_review_label_says_so(self):
+        self.deliver_for_real()
+        self.github(pull(labels=("app:engine",)))
+        self.run_once()
+        self.assertIn("no risk or review label", self.requests()[0]["stdin"])
 
-    def test_risk_high_mails_gigi_even_when_small(self):
-        mails = self.mail_for(labels=("risk:high",))
-        self.assertIn("the risk:high label", mails[0]["stdin"])
+    def test_the_review_human_only_label_counts_as_found(self):
+        self.deliver_for_real()
+        self.github(pull(labels=("review:human-only",)))
+        self.run_once()
+        self.assertIn("review:human-only", self.requests()[0]["stdin"])
 
     def test_the_mail_is_sent_once(self):
-        self.mail_for(labels=("risk:high",))
+        self.deliver_for_real()
+        self.github(pull())
         self.run_once()
-        self.assertEqual(len(self.mails()), 1)
+        self.run_once()
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_new_commits_mail_phagey_for_a_delta_review(self):
+        self.reviewed_then(
+            requested=False, reviews=[review("r1", commit="h1")], head="h2"
+        )
+        [delta] = self.requests()
+        self.assertEqual(
+            delta["args"][4], "pre-review: ArcadeAI/monorepo#5766 RIV-12 head h2"
+        )
+        self.assertIn("HEAD=h2", delta["stdin"])
+        self.assertIn("SINCE=h1", delta["stdin"])
+
+    def test_being_asked_again_mails_phagey_since_rivers_review(self):
+        self.reviewed_then(reviews=[review("r1", commit="h1")])
+        [again] = self.requests()
+        self.assertIn("HEAD=h1", again["stdin"])
+        self.assertIn("SINCE=h1", again["stdin"])
+
+    def test_a_re_request_after_flagged_new_commits_adds_no_second_mail(self):
+        self.reviewed_then(
+            requested=False, reviews=[review("r1", commit="h1")], head="h2"
+        )
+        self.github(pull(reviews=[review("r1", commit="h1")], head="h2"))
+        self.run_once()
+        self.assertEqual(len(self.requests()), 1)
 
     def test_a_failed_mail_is_retried_without_recreating_the_issue(self):
-        (self.gt_home / "FAIL").touch()
         self.deliver_for_real()
-        self.github(pull(labels=("risk:high",)))
+        self.github(pull())
+        (self.gt_home / "FAIL").touch()
         with self.assertRaises(self.inbox.ReviewInboxError):
             self.run_once()
-        self.assertEqual(self.record()["riv"], "RIV-12")
         (self.gt_home / "FAIL").unlink()
+        (self.gt_home / "calls.jsonl").unlink()
         self.run_once()
         self.assertEqual(self.tools(), ["Linear.save_issue"])
-        self.assertEqual(len(self.mails()), 2, "one failed send, one retry")
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_a_record_from_before_pre_reviews_still_works(self):
+        self.tracked(pull())
+        state = self.state()
+        del state["prs"][KEY]["pre_review"]
+        (self.home / "state.json").write_text(json.dumps(state))
+        self.github(pull(requested=False, reviews=[review("r1", commit="h1")]))
+        self.run_once()
+        self.github(
+            pull(requested=False, reviews=[review("r1", commit="h1")], head="h2")
+        )
+        self.run_once()
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_with_no_pre_review_after_3_hours_phagey_is_mailed_once_more(self):
+        self.deliver_for_real()
+        self.github(pull())
+        with self.at("2026-12-08T10:00:00Z"):
+            self.run_once()
+        with self.at("2026-12-08T12:59:00Z"):
+            self.run_once()
+        self.assertEqual(self.overdue(), [])
+        with self.at("2026-12-08T13:01:00Z"):
+            self.run_once()
+            self.run_once()
+        [late] = self.overdue()
+        self.assertEqual(
+            late["args"][4], "pre-review overdue: ArcadeAI/monorepo#5766 RIV-12 head h1"
+        )
+        self.assertIn("pre-reviewed RIV-12", late["stdin"])
+
+    def test_a_recorded_pre_review_stops_the_escalation(self):
+        self.deliver_for_real()
+        self.github(pull())
+        with self.at("2026-12-08T10:00:00Z"):
+            self.run_once()
+        self.assertIn("RIV-12", self.inbox.command_pre_reviewed("RIV-12"))
+        with self.at("2026-12-08T14:00:00Z"):
+            self.run_once()
+        self.assertEqual(self.overdue(), [])
+
+    def test_recording_an_older_head_does_not_complete_a_newer_request(self):
+        self.deliver_for_real()
+        self.github(pull())
+        with self.at("2026-12-08T10:00:00Z"):
+            self.run_once()
+        self.github(pull(requested=False, reviews=[review("r1", commit="h1")]))
+        self.run_once()
+        self.github(
+            pull(requested=False, reviews=[review("r1", commit="h1")], head="h2")
+        )
+        with self.at("2026-12-08T11:00:00Z"):
+            self.run_once()
+        # phagey was still finishing h1 when h2 was mailed.
+        self.inbox.command_pre_reviewed(KEY, "h1")
+        with self.at("2026-12-08T14:01:00Z"):
+            self.run_once()
+        [late] = self.overdue()
+        self.assertIn("head h2", late["args"][4])
+
+    def test_the_mails_name_the_head_to_record(self):
+        self.deliver_for_real()
+        self.github(pull())
+        self.run_once()
+        self.assertIn("pre-reviewed RIV-12 h1", self.requests()[0]["stdin"])
+
+    def test_a_short_head_matches_and_an_unknown_head_is_an_error(self):
+        self.deliver_for_real()
+        self.github(pull(head="abcdef1234567890"))
+        self.run_once()
+        self.inbox.command_pre_reviewed("RIV-12", "abcdef1")
+        self.assertTrue(self.record()["pre_review"][0]["done"])
+        with self.assertRaises(self.inbox.ReviewInboxError):
+            self.inbox.command_pre_reviewed("RIV-12", "ffffff")
+
+    def test_a_push_after_a_recorded_pre_review_starts_a_new_wait(self):
+        self.deliver_for_real()
+        self.github(pull())
+        with self.at("2026-12-08T10:00:00Z"):
+            self.run_once()
+        self.inbox.command_pre_reviewed(KEY)
+        self.github(pull(requested=False, reviews=[review("r1", commit="h1")]))
+        self.run_once()
+        self.github(
+            pull(requested=False, reviews=[review("r1", commit="h1")], head="h2")
+        )
+        with self.at("2026-12-08T11:00:00Z"):
+            self.run_once()
+        with self.at("2026-12-08T14:01:00Z"):
+            self.run_once()
+        [late] = self.overdue()
+        self.assertIn("head h2", late["args"][4])
+
+    def test_a_pr_that_finishes_is_not_escalated(self):
+        self.deliver_for_real()
+        self.github(pull())
+        with self.at("2026-12-08T10:00:00Z"):
+            self.run_once()
+        self.github(pull(state="MERGED"))
+        with self.at("2026-12-08T14:00:00Z"):
+            self.run_once()
+        self.assertEqual(self.overdue(), [])
+
+    def test_recording_a_pre_review_for_an_unknown_issue_is_an_error(self):
+        with self.assertRaises(self.inbox.ReviewInboxError):
+            self.inbox.command_pre_reviewed("RIV-999")
+
+    def test_the_brief_is_versioned_and_plugin_md_points_at_it(self):
+        brief = HERE.parents[1] / "briefs" / "pre-review.md"
+        self.assertTrue(brief.exists())
+        self.assertIn("Pre-review brief", brief.read_text())
+        self.assertIn("briefs/pre-review.md", (HERE / "plugin.md").read_text())
 
 
 class Transitions(ReviewInboxTest):
@@ -499,7 +704,8 @@ class DryRun(ReviewInboxTest):
             "WOULD CALL Linear.save_issue for ArcadeAI/monorepo#5766 (create)", log
         )
         self.assertIn('"title": "Review: #5766', log)
-        self.assertIn("WOULD SEND to monorepo/crew/gigi", log)
+        self.assertNotIn("monorepo/crew/gigi", log)
+        self.assertIn("WOULD SEND to monorepo/crew/phagey", log)
 
     def test_dry_run_records_progress_so_each_write_is_logged_once(self):
         self.github(pull())
@@ -592,7 +798,7 @@ class AbandonedRuns(ReviewInboxTest):
         os.utime(lease, (stale, stale))
 
     def reconcile_mails(self):
-        return [m for m in self.mails() if m["args"][2] == "monorepo/crew/phagey"]
+        return self.mails(to=PHAGEY, subject="review-inbox: check RIV")
 
     def test_a_create_from_a_run_that_never_applied_is_held_not_repeated(self):
         self.abandon_a_create()
@@ -733,7 +939,7 @@ class GatewayResults(ReviewInboxTest):
         self.github(pull())
 
     def reconcile_mails(self):
-        return [m for m in self.mails() if m["args"][2] == "monorepo/crew/phagey"]
+        return self.mails(to=PHAGEY, subject="review-inbox: check RIV")
 
     def test_a_create_that_returns_some_other_id_is_held_not_repeated(self):
         self.create_returns_an_id_that_is_not_a_riv_identifier()

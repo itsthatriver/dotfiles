@@ -128,9 +128,21 @@ Do not escalate on failure; `review_inbox.py` owns escalation.
   state Todo, label `needs-river`, assigned to River. The description has the
   author, size, risk label, why River was asked (CODEOWNERS or added manually),
   the PR link, and the first two lines of the PR description.
-- **Large or risky PRs:** over 500 changed lines, or labelled `risk:high`. The
-  script mails `monorepo/crew/gigi` asking for a read-only preliminary review,
-  with the PR and RIV links.
+- **Priority and pre-review:** the issue is created at priority 2 (High), because
+  someone is blocked on River. Every new request, every push after River's
+  review, and every re-request also mails `monorepo/crew/phagey` once, subject
+  `pre-review: <repo>#<n> <RIV-id> head <sha>`, with the PR link, title, author,
+  any risk or review label, `HEAD=` and, for a push or re-request, `SINCE=` (River's
+  last reviewed commit, for a delta review). phagey pre-reviews it by the brief at
+  [`gastown/briefs/pre-review.md`](../../briefs/pre-review.md) and replaces the
+  issue description, so the description is phagey's after create; later changes
+  still arrive as comments. If a request isn't recorded as pre-reviewed 3 hours
+  after the mail, phagey gets one `pre-review overdue:` mail. It is recorded with
+  `review_inbox.py pre-reviewed <RIV-N> <head>` (the mail prints it; state only, no
+  Linear read, and only that head is acknowledged). A PR that
+  finishes is not reminded about. Dogs never run `pre-reviewed`.
+  Large or risky PRs no longer mail `monorepo/crew/gigi` for a preliminary review;
+  the pre-review covers every request.
 - **Request withdrawn, PR merged or closed, or River reviewed:** a comment, then
   Done.
 - **New commits after River's review, or River asked again:** a comment, then
