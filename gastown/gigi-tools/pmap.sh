@@ -5,7 +5,8 @@
 #   pmap.sh list                          show active entries
 # watch-wake.sh reads the active entries to tell a crashed polecat from a finished one.
 set -euo pipefail
-map=~/.local/share/gigi-tools/polecat-map.tsv
+map=${GIGI_TOOLS_DIR:-$HOME/.local/share/gigi-tools}/polecat-map.tsv
+mkdir -p "$(dirname "$map")"
 touch "$map"
 case "${1:-list}" in
   add)

@@ -1,31 +1,61 @@
 #!/usr/bin/env python3
-"""resolve-readme-union.py <README.md>: resolve a values-table conflict by keeping every row from both sides,
-ordered as the PR side (HEAD) with main-only rows inserted after their main predecessor; pads the key column
-to match its neighbours."""
-import re, sys
-p = sys.argv[1]
-s = open(p).read()
-m = re.search(r'<<<<<<< HEAD\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n', s, re.S)
-if not m:
-    sys.exit("no conflict")
-a, b = m.group(1).split('||||||| ')[0].splitlines(), m.group(2).splitlines()
-key = lambda l: l.split('|')[1].strip() if l.startswith('|') else l
-out = list(a)
-for i, l in enumerate(b):
-    if key(l) in [key(x) for x in out]:
-        continue
-    prev = key(b[i - 1]) if i else None
-    idxs = [j for j, x in enumerate(out) if key(x) == prev]
-    out.insert(idxs[0] + 1 if idxs else len(out), l)
-    print("inserted", key(l))
-fixed = []
-for n, l in enumerate(out):
-    if l.startswith('| `') and n and out[n - 1].startswith('| `'):
-        w = len(out[n - 1].split('|')[1])
-        if len(l.split('|')[1]) != w:
-            c = l.split('|'); c[1] = ' ' + c[1].strip().ljust(w - 2) + ' '; l = '|'.join(c)
-    fixed.append(l)
-s = s[:m.start()] + "\n".join(fixed) + "\n" + s[m.end():]
-if re.search(r'^(<<<<<<<|=======|>>>>>>>)', s, re.M):
-    sys.exit("more conflicts remain")
-open(p, 'w').write(s)
+"""resolve-readme-union.py <README.md>: resolve a values-table conflict by keeping every row from both sides.
+
+Order is the PR side's, with main-only rows inserted after their predecessor on main's side; a new row's key
+column is padded to its neighbour. It refuses, writing nothing and exiting non-zero, when both sides have a row
+with the same key but different text (one side's edit would be lost), when there are no table rows, or when the
+conflict has an empty side; it prints both rows. Handles diff3 conflict blocks (the base section is dropped)."""
+import re
+import sys
+
+CONFLICT = re.compile(r'<<<<<<< [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n', re.S)
+squash = lambda l: re.sub(r'\s+', ' ', l).strip()
+
+
+def key(line):
+    return line.split('|')[1].strip() if line.startswith('|') else line
+
+
+def main(path):
+    text = open(path).read()
+    m = CONFLICT.search(text)
+    if not m:
+        sys.exit(f"{path}: no conflict found")
+    pr_side = m.group(1).split('||||||| ')[0].splitlines()
+    main_side = m.group(2).splitlines()
+    if not pr_side or not main_side:
+        sys.exit(f"{path}: a side of the conflict is empty; resolve it by hand")
+    pr_rows = {key(l): l for l in pr_side if l.startswith('|')}
+    differing = [(pr_rows[key(l)], l) for l in main_side
+                 if l.startswith('|') and key(l) in pr_rows and not set(key(l)) <= set('- ')
+                 and squash(pr_rows[key(l)]) != squash(l)]
+    if differing:
+        print(f"{path}: both sides changed the same row; resolve by hand:", file=sys.stderr)
+        for mine, theirs in differing:
+            print(f"  PR  : {mine[:150]}\n  MAIN: {theirs[:150]}", file=sys.stderr)
+        sys.exit(1)
+    out = list(pr_side)
+    for i, line in enumerate(main_side):
+        if not line.startswith('|') or key(line) in {key(x) for x in out}:
+            continue
+        prev = key(main_side[i - 1]) if i else None
+        at = [j for j, x in enumerate(out) if key(x) == prev]
+        out.insert(at[0] + 1 if at else len(out), line)
+        print("inserted", key(line))
+    fixed = []
+    for n, line in enumerate(out):
+        if line.startswith('| `') and n and out[n - 1].startswith('| `'):
+            width = len(out[n - 1].split('|')[1])
+            if len(line.split('|')[1]) != width:
+                cells = line.split('|')
+                cells[1] = ' ' + cells[1].strip().ljust(width - 2) + ' '
+                line = '|'.join(cells)
+        fixed.append(line)
+    result = text[:m.start()] + '\n'.join(fixed) + '\n' + text[m.end():]
+    if re.search(r'^(<<<<<<<|=======|>>>>>>>)', result, re.M):
+        sys.exit(f"{path}: more conflicts remain; resolve them by hand")
+    open(path, 'w').write(result)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1])

@@ -23,7 +23,20 @@ reviewed and versioned instead of existing only in one rig.
   swallowed failure pushes an unformatted schema that fails `Check Biome` and `values-schema`.
 - Refresh a PR right before its enqueue. Main moves constantly and each push re-runs the PR's checks.
 
+## Exit codes
+
+`merge-main-pr.sh`: 0 pushed or up to date, 1 conflict (merge aborted), 2 missing tool, 3 conflict marker left,
+4 merge failed without a conflict, 5 unreadable file. `gate.sh`: 0 only on `GATE: PASS`, 1 on `GATE: FAIL` or when a
+check could not be read. `verify-resolutions.sh`: 0 identical, 1 a difference printed, 2 bad file or commit.
+Both resolvers exit non-zero and write nothing when they would lose or duplicate a line.
+
+## Tests
+
+`bash tests/run.sh` runs fixtures for the resolvers, `verify-resolutions.sh`, `merge-main-pr.sh` (a local origin
+and a stubbed `gh`, including a conflict marker in a file name with a space) and `gate.sh` (failed API calls).
+
 ## Environment
 
 `GIGI_REPO_DIR` (clone to fetch from), `GIGI_SCRATCH` (worktree directory), `GIGI_REPO` (GitHub repo),
-`GIGI_NODE_MODULES` (a root `node_modules` to symlink instead of installing one).
+`GIGI_NODE_MODULES` (a root `node_modules` to symlink instead of installing one), `GIGI_TOOLS_DIR` (where
+`pmap.sh` keeps its map), `GIGI_TOWN_DIR` and `GIGI_RIG` (the Gas Town root and rig `sling-safe.sh` uses).

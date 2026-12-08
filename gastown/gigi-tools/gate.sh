@@ -2,7 +2,7 @@
 # gate.sh <pr> [repo]: the Ready-for-River gate. Prints one line per check and a
 # final "GATE: PASS|FAIL". Lines for checks still running contain "pending".
 set -u
-pr=$1; repo=${2:-ArcadeAI/monorepo}
+pr=${1:?usage: gate.sh <pr> [repo]}; repo=${2:-${GIGI_REPO:-ArcadeAI/monorepo}}
 owner=${repo%/*}; name=${repo#*/}
 j=$(gh pr view "$pr" -R "$repo" --json number,title,state,isDraft,mergeable,autoMergeRequest,body,baseRefName,headRefOid,statusCheckRollup) || { echo "GATE: FAIL (cannot read PR)"; exit 1; }
 fail=0
@@ -28,8 +28,11 @@ if [ -n "$fails" ]; then bad "CI not green: fail: $fails${pend:+; pending: $pend
 elif [ -n "$pend" ]; then bad "CI not green: pending: $pend"
 else ok "CI green, Vercel excluded ($total checks)"; fi
 sha=$(jq -r .headRefOid <<<"$j")
-ar=$(gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=100" --jq '[.workflow_runs[]|select(.conclusion=="action_required")]|length' 2>/dev/null || echo 0)
-[ "${ar:-0}" = 0 ] && ok "no workflows awaiting approval" || bad "$ar workflow run(s) awaiting approval"
+if ar=$(gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=100" --jq '[.workflow_runs[]|select(.conclusion=="action_required")]|length' 2>&1); then
+  [ "$ar" = 0 ] && ok "no workflows awaiting approval" || bad "$ar workflow run(s) awaiting approval"
+else
+  bad "cannot read workflow runs: $ar"
+fi
 named() { # named <label> <regex>: the latest check whose name matches
   local r; r=$(jq -r --arg re "$2" '[.[]|select(.n|test($re))]|last // empty|"\(.done) \(.o)"' <<<"$checks")
   if [ -z "$r" ]; then bad "$1: missing"; return; fi
@@ -43,6 +46,20 @@ named "agent" '^agent$'
 named "Merge ready" '^Merge ready$'
 named "Cursor Bugbot" 'Cursor Bugbot'
 named "Cursor Security Agent" 'Cursor Security Agent'
-open=$(gh api graphql -f query='query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){reviewThreads(first:100){nodes{isResolved}}}}}' -f o="$owner" -f n="$name" -F p="$pr" --jq '[.data.repository.pullRequest.reviewThreads.nodes[]|select(.isResolved==false)]|length')
-[ "${open:-0}" = 0 ] && ok "0 unresolved threads" || bad "$open unresolved threads"
-[ $fail = 0 ] && echo "GATE: PASS" || echo "GATE: FAIL"
+# Every review thread, 100 at a time. A failed query is a failure, never "0 unresolved".
+unresolved=0; cursor=""; threads_ok=1
+while :; do
+  if ! page=$(gh api graphql -f query='query($o:String!,$n:String!,$p:Int!,$c:String){repository(owner:$o,name:$n){pullRequest(number:$p){reviewThreads(first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{isResolved}}}}}' \
+      -f o="$owner" -f n="$name" -F p="$pr" ${cursor:+-f c="$cursor"} 2>&1); then
+    bad "cannot read review threads: $page"; threads_ok=0; break
+  fi
+  n=$(jq -r '[.data.repository.pullRequest.reviewThreads.nodes[]|select(.isResolved==false)]|length' <<<"$page") \
+    || { bad "cannot parse review threads"; threads_ok=0; break; }
+  unresolved=$((unresolved + n))
+  [ "$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage' <<<"$page")" = true ] || break
+  cursor=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor' <<<"$page")
+done
+if [ "$threads_ok" = 1 ]; then
+  [ "$unresolved" = 0 ] && ok "0 unresolved threads" || bad "$unresolved unresolved threads"
+fi
+if [ "$fail" = 0 ]; then echo "GATE: PASS"; exit 0; else echo "GATE: FAIL"; exit 1; fi
