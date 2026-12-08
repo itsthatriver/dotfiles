@@ -67,20 +67,26 @@ Call `Arcade_UseTool` on `prod-full-suite` with that `tool_name` and those
 `inputs`, copied exactly. For example, the line
 
 ```text
-CALL c1 {"tool_name": "Linear.AddComment", "inputs": {"issue": "RIV-12"}}
+CALL c1 {"tool_name": "Linear.save_comment", "inputs": {"issueId": "RIV-12"}}
 ```
 
-means `Arcade_UseTool` with `tool_name` `Linear.AddComment` and `inputs`
-`{"issue": "RIV-12"}`. Real lines carry more inputs; pass them all.
+means `Arcade_UseTool` with `tool_name` `Linear.save_comment` and `inputs`
+`{"issueId": "RIV-12"}`. Real lines carry more inputs; pass them all.
 
 Write the tool's JSON result, complete and unedited, to
 `~/gt/.runtime/review-inbox/pending/<id>.json`:
 
 ```bash
 cat > ~/gt/.runtime/review-inbox/pending/c1.json <<'REVIEW_INBOX_RESULT'
-{"id": "...", "issue_identifier": "RIV-12", "...": "the whole result"}
+{"result": "{\"id\": \"...\", \"...\": \"the whole result\"}"}
 REVIEW_INBOX_RESULT
 ```
+
+Save it as the tool returned it, with or without its `{"result": ...}`
+wrapper. If the gateway saved a large result to a file instead of showing it,
+copy that file: `cp <that file> ~/gt/.runtime/review-inbox/pending/c1.json`.
+A `save_issue` result often shows the issue as it was before the write (old
+state or labels). That is not a failure; save it as is. The script checks it.
 
 If a call fails, write nothing for it, make NO further calls, and remember its
 error.
@@ -95,7 +101,7 @@ If a call failed in Step 2, pass its error:
 
 ```bash
 python3 ~/gt/plugins/review-inbox/review_inbox.py apply \
-  "c2 Linear.UpdateIssue: <its error>"
+  "c2 Linear.save_issue: <its error>"
 ```
 
 It prints one summary line, e.g. `review-inbox: 2 PR(s) written to RIV, 1

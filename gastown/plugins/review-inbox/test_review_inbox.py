@@ -14,7 +14,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 RIVER = "itsthatriver"
 KEY = "ArcadeAI/monorepo#5766"
-NEEDS_RIVER = "66b00900-266c-4e29-986a-8498b980185b"
+NEEDS_RIVER = "needs-river"
+RIVER_LINEAR_ID = "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"
 
 FAKE_GH = textwrap.dedent(
     """\
@@ -176,24 +177,26 @@ class ReviewInboxTest(unittest.TestCase):
         (self.home / "DELIVER").touch()
 
     def linear_result(self, call):
+        """What the gateway returns. An update echoes the issue as it was before
+        the write, so its status and labels are stale."""
         inputs = call["inputs"]
-        if call["tool_name"] == "Linear.CreateIssue":
+        if call["tool_name"] == "Linear.save_issue" and "id" not in inputs:
             riv = f"RIV-{self.next_riv}"
             self.next_riv += 1
             return {
-                "issue": {
-                    "identifier": riv,
-                    "url": f"https://linear.app/arcadedev/issue/{riv}",
-                },
-                "created": True,
+                "id": riv,
+                "uuid": f"uuid-{riv}",
+                "title": inputs["title"],
+                "url": f"https://linear.app/arcadedev/issue/{riv}",
+                "status": "Todo",
             }
-        if call["tool_name"] == "Linear.AddComment":
+        if call["tool_name"] == "Linear.save_comment":
             return {
-                "id": "cmt-1",
-                "issue_identifier": inputs["issue"],
+                "id": "6f1c2d3e-0000-4000-8000-000000000001",
                 "body": inputs["body"],
+                "author": {"id": RIVER_LINEAR_ID, "name": "River"},
             }
-        return {"issue": {"identifier": inputs["issue_id"]}, "updated": True}
+        return {"id": inputs["id"], "uuid": "uuid-x", "status": "Todo", "labels": []}
 
     def run_once(self, fail_at=None):
         """One dog run: check, make each printed call, then apply."""
@@ -252,7 +255,7 @@ class NewRequests(ReviewInboxTest):
         self.deliver_for_real()
         self.github(pull(labels=("risk:medium",)))
         self.run_once()
-        self.assertEqual(self.tools(), ["Linear.CreateIssue"])
+        self.assertEqual(self.tools(), ["Linear.save_issue"])
         inputs = self.linear[0]["inputs"]
         self.assertEqual(
             {k: v for k, v in inputs.items() if k != "description"},
@@ -260,8 +263,8 @@ class NewRequests(ReviewInboxTest):
                 "team": "RIV",
                 "title": "Review: #5766 feat(engine): central multi-profile status read",
                 "state": "Todo",
-                "labels_to_add": [NEEDS_RIVER],
-                "assignee": "river@arcade.dev",
+                "labels": [NEEDS_RIVER],
+                "assignee": RIVER_LINEAR_ID,
             },
         )
         description = inputs["description"]
@@ -295,7 +298,7 @@ class NewRequests(ReviewInboxTest):
         self.github(pull())
         self.run_once()
         self.assertEqual(self.run_once(), "NOTHING_CHANGED")
-        self.assertEqual(self.tools(), ["Linear.CreateIssue"])
+        self.assertEqual(self.tools(), ["Linear.save_issue"])
 
     def test_a_codeowner_request_says_so(self):
         self.deliver_for_real()
@@ -361,18 +364,18 @@ class PreliminaryReviewMail(ReviewInboxTest):
         self.assertEqual(self.record()["riv"], "RIV-12")
         (self.gt_home / "FAIL").unlink()
         self.run_once()
-        self.assertEqual(self.tools(), ["Linear.CreateIssue"])
+        self.assertEqual(self.tools(), ["Linear.save_issue"])
         self.assertEqual(len(self.mails()), 2, "one failed send, one retry")
 
 
 class Transitions(ReviewInboxTest):
     def assert_comment_then(self, update, phrase):
-        self.assertEqual(self.tools(), ["Linear.AddComment", "Linear.UpdateIssue"])
+        self.assertEqual(self.tools(), ["Linear.save_comment", "Linear.save_issue"])
         comment, change = (call["inputs"] for call in self.linear)
-        self.assertEqual(comment["issue"], "RIV-12")
+        self.assertEqual(comment["issueId"], "RIV-12")
         self.assertIn(phrase, comment["body"])
         self.assertNotIn("Delta", comment["body"])
-        self.assertEqual(change, {"issue_id": "RIV-12", **update})
+        self.assertEqual(change, {"id": "RIV-12", **update})
 
     def test_a_withdrawn_request_comments_then_moves_to_done(self):
         self.tracked(pull())
@@ -422,7 +425,7 @@ class Transitions(ReviewInboxTest):
         pushed = pull(requested=False, reviews=[review("r1", commit="h1")], head="h2")
         self.github(pushed)
         self.run_once()
-        self.assert_comment_then({"labels_to_add": [NEEDS_RIVER]}, "head h2")
+        self.assert_comment_then({"addLabels": [NEEDS_RIVER]}, "head h2")
         self.linear.clear()
         self.assertEqual(self.run_once(), "NOTHING_CHANGED")
 
@@ -455,7 +458,7 @@ class Transitions(ReviewInboxTest):
         self.linear.clear()
         self.github(pull(reviews=[review("r1")]))
         self.run_once()
-        self.assert_comment_then({"labels_to_add": [NEEDS_RIVER]}, "requested again")
+        self.assert_comment_then({"addLabels": [NEEDS_RIVER]}, "requested again")
 
     def test_being_asked_again_after_new_commits_were_flagged_writes_nothing(self):
         self.tracked(pull())
@@ -493,7 +496,7 @@ class DryRun(ReviewInboxTest):
         self.assertEqual(self.gt_calls(), [], "gt is never called")
         log = (self.home / "dry-run.log").read_text()
         self.assertIn(
-            "WOULD CALL Linear.CreateIssue for ArcadeAI/monorepo#5766 (create)", log
+            "WOULD CALL Linear.save_issue for ArcadeAI/monorepo#5766 (create)", log
         )
         self.assertIn('"title": "Review: #5766', log)
         self.assertIn("WOULD SEND to monorepo/crew/gigi", log)
@@ -505,7 +508,7 @@ class DryRun(ReviewInboxTest):
         self.github(pull(state="MERGED"))
         self.assertIn("2 Linear write(s)", self.run_once())
         log = (self.home / "dry-run.log").read_text()
-        self.assertIn('"issue": "dry-run"', log)
+        self.assertIn('"issueId": "dry-run"', log)
         self.assertEqual(self.gt_calls(), [])
 
     def test_turning_on_delivery_creates_real_issues_for_open_requests(self):
@@ -515,7 +518,7 @@ class DryRun(ReviewInboxTest):
         self.run_once()
         self.deliver_for_real()
         self.run_once()
-        self.assertEqual(self.tools(), ["Linear.CreateIssue"])
+        self.assertEqual(self.tools(), ["Linear.save_issue"])
         self.assertEqual(self.record()["riv"], "RIV-12")
 
 
@@ -525,10 +528,10 @@ class FailuresAndRetries(ReviewInboxTest):
         self.github(pull(state="MERGED"))
         with self.assertRaises(self.inbox.ReviewInboxError):
             self.run_once(fail_at="c2")
-        self.assertEqual(self.tools(), ["Linear.AddComment"])
+        self.assertEqual(self.tools(), ["Linear.save_comment"])
         self.assertEqual(self.record()["phase"], "requested")
         self.run_once()
-        self.assertEqual(self.tools(), ["Linear.AddComment", "Linear.UpdateIssue"])
+        self.assertEqual(self.tools(), ["Linear.save_comment", "Linear.save_issue"])
         self.assertEqual(self.record()["phase"], "closed")
 
     def test_a_failed_create_is_retried_next_run(self):
@@ -537,7 +540,7 @@ class FailuresAndRetries(ReviewInboxTest):
         with self.assertRaises(self.inbox.ReviewInboxError):
             self.run_once(fail_at="c1")
         self.run_once()
-        self.assertEqual(self.tools(), ["Linear.CreateIssue"])
+        self.assertEqual(self.tools(), ["Linear.save_issue"])
         self.assertEqual(self.record()["riv"], "RIV-12")
 
     def test_a_result_that_is_not_a_success_counts_as_a_failure(self):
@@ -614,7 +617,7 @@ class AbandonedRuns(ReviewInboxTest):
         self.run_once()
         self.inbox.command_retry(KEY)
         self.run_once()
-        self.assertEqual(self.tools(), ["Linear.CreateIssue"])
+        self.assertEqual(self.tools(), ["Linear.save_issue"])
 
     def test_a_create_that_apply_recorded_is_never_held(self):
         self.deliver_for_real()
@@ -636,13 +639,13 @@ class AbandonedRuns(ReviewInboxTest):
         self.run_once()
         self.assertEqual(self.record()["riv"], "RIV-12")
         self.assertNotIn("unconfirmed_create", self.record())
-        self.assertEqual(self.tools(), ["Linear.CreateIssue"])
+        self.assertEqual(self.tools(), ["Linear.save_issue"])
 
     def test_a_reported_failure_is_not_mistaken_for_an_abandoned_run(self):
         self.abandon_a_create()
-        self.inbox.command_fail("c1 Linear.CreateIssue: timeout")
+        self.inbox.command_fail("c1 Linear.save_issue: timeout")
         self.run_once()
-        self.assertEqual(self.tools(), ["Linear.CreateIssue"])
+        self.assertEqual(self.tools(), ["Linear.save_issue"])
 
 
 class OneRunAtATime(ReviewInboxTest):
@@ -661,14 +664,16 @@ class OneRunAtATime(ReviewInboxTest):
     def test_apply_ends_the_run(self):
         self.start_a_run()
         (self.home / "pending" / "c1.json").write_text(
-            json.dumps({"issue": {"identifier": "RIV-12"}, "created": True})
+            json.dumps(
+                {"id": "RIV-12", "url": "https://linear.app/arcadedev/issue/RIV-12"}
+            )
         )
         self.inbox.command_apply("")
         self.assertNotEqual(self.inbox.command_check(), "BUSY")
 
     def test_fail_ends_the_run(self):
         self.start_a_run()
-        self.inbox.command_fail("c1 Linear.CreateIssue: timeout")
+        self.inbox.command_fail("c1 Linear.save_issue: timeout")
         self.assertNotEqual(self.inbox.command_check(), "BUSY")
 
     def test_a_run_older_than_the_lease_is_treated_as_dead(self):
@@ -679,6 +684,64 @@ class OneRunAtATime(ReviewInboxTest):
         self.run_once()
         self.assertEqual(self.tools(), [])
         self.assertTrue(self.record()["unconfirmed_create"])
+
+
+class GatewayResults(ReviewInboxTest):
+    """The gateway's save_* tools often echo the object as it was before the
+    write, so a result proves success only by naming the right object."""
+
+    def answer_with(self, result_for):
+        gateway = self.linear_result
+        self.linear_result = lambda call: result_for(call, gateway(call))
+
+    def test_a_result_wrapped_in_the_gateway_envelope_is_read(self):
+        self.answer_with(lambda call, result: {"result": json.dumps(result)})
+        self.deliver_for_real()
+        self.github(pull())
+        self.run_once()
+        self.assertEqual(self.record()["riv"], "RIV-12")
+        self.assertEqual(
+            self.record()["riv_url"], "https://linear.app/arcadedev/issue/RIV-12"
+        )
+
+    def test_an_update_echoing_the_issue_before_the_write_counts_as_done(self):
+        self.tracked(pull())
+        self.github(pull(state="MERGED"))
+        self.run_once()
+        self.assertEqual(self.record()["phase"], "closed")
+        self.assertNotIn("partial", self.record())
+
+    def test_a_create_result_without_a_riv_identifier_is_not_a_success(self):
+        self.answer_with(lambda call, result: {"error": "tool not found"})
+        self.deliver_for_real()
+        self.github(pull())
+        with self.assertRaises(self.inbox.ReviewInboxError):
+            self.run_once()
+        self.assertNotIn("riv", self.state()["prs"].get(KEY, {}))
+
+    def test_a_comment_result_without_an_id_is_not_a_success(self):
+        self.tracked(pull())
+        self.github(pull(state="MERGED"))
+        self.answer_with(
+            lambda call, result: (
+                {"body": "x"} if call["tool_name"] == "Linear.save_comment" else result
+            )
+        )
+        with self.assertRaises(self.inbox.ReviewInboxError):
+            self.run_once()
+        self.assertNotEqual(self.record()["phase"], "closed")
+
+    def test_an_update_result_for_another_issue_is_not_a_success(self):
+        self.tracked(pull())
+        self.github(pull(state="MERGED"))
+        self.answer_with(
+            lambda call, result: (
+                {"id": "RIV-99"} if call["tool_name"] == "Linear.save_issue" else result
+            )
+        )
+        with self.assertRaises(self.inbox.ReviewInboxError):
+            self.run_once()
+        self.assertNotEqual(self.record()["phase"], "closed")
 
 
 if __name__ == "__main__":
