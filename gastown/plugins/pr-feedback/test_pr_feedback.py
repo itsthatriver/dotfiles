@@ -73,8 +73,16 @@ def who(login: str, typename: str = "User") -> dict:
     return {"login": login, "__typename": typename}
 
 
-def comment(comment_id, login, body="please rename this", at=None, typename="User"):
+def comment(
+    comment_id,
+    login,
+    body="please rename this",
+    at=None,
+    typename="User",
+    state="SUBMITTED",
+):
     return {
+        "state": state,
         "id": comment_id,
         "url": f"https://github.com/x/y/pull/1#comment-{comment_id}",
         "author": who(login, typename),
@@ -283,6 +291,38 @@ class Detection(PrFeedbackTest):
         )
         self.run_plugin()
         self.assertEqual(self.mails(), [])
+
+    def test_rivers_unpublished_draft_reply_does_not_answer_a_thread(self):
+        self.open_pr(
+            threads=[
+                thread(
+                    "T1",
+                    [
+                        comment("c1", "jose", "needs a test", at=ago(minutes=40)),
+                        comment(
+                            "c2", RIVER, "draft", at=ago(minutes=5), state="PENDING"
+                        ),
+                    ],
+                )
+            ]
+        )
+        self.run_plugin()
+        [mail] = self.mails(GIGI)
+        self.assertIn("needs a test", mail["body"])
+
+    def test_rivers_unpublished_draft_does_not_answer_a_review(self):
+        self.open_pr(
+            reviews=[review("r1", "jose", body="please rethink", at=ago(hours=2))],
+            threads=[
+                thread(
+                    "T1",
+                    [comment("c1", RIVER, "draft", at=ago(minutes=5), state="PENDING")],
+                )
+            ],
+        )
+        self.run_plugin()
+        [mail] = self.mails(GIGI)
+        self.assertIn("please rethink", mail["body"])
 
     def test_a_review_with_a_body_after_rivers_last_comment_is_reported(self):
         self.open_pr(

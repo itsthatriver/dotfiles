@@ -66,7 +66,7 @@ query($owner: String!, $name: String!, $number: Int!) {
         nodes {
           id isResolved path line
           comments(last: 10) {
-            nodes { id url body createdAt author { login __typename } }
+            nodes { id url body createdAt state author { login __typename } }
           }
         }
       }
@@ -192,6 +192,12 @@ def is_bot(node: dict) -> bool:
     )
 
 
+def thread_comments(thread: dict) -> list[dict]:
+    """A thread's published comments. River's own drafts show up in what GitHub
+    returns to her, but nobody else can read them, so they answer nothing."""
+    return [c for c in thread["comments"]["nodes"] if c.get("state") != "PENDING"]
+
+
 def is_other_human(node: dict) -> bool:
     return login(node) != RIVER and not is_bot(node)
 
@@ -216,7 +222,7 @@ def rivers_last_activity(pull: dict) -> datetime | None:
     stamps += [
         parse_time(c["createdAt"])
         for t in pull["reviewThreads"]["nodes"]
-        for c in t["comments"]["nodes"]
+        for c in thread_comments(t)
         if login(c) == RIVER
     ]
     return max(stamps, default=None)
@@ -237,7 +243,7 @@ def find_feedback(pull: dict) -> list[dict]:
     """The unanswered human feedback on one PR, oldest first."""
     items = []
     for thread in pull["reviewThreads"]["nodes"]:
-        humans = [c for c in thread["comments"]["nodes"] if not is_bot(c)]
+        humans = [c for c in thread_comments(thread) if not is_bot(c)]
         if thread["isResolved"] or not humans or not is_other_human(humans[-1]):
             continue
         last = humans[-1]
