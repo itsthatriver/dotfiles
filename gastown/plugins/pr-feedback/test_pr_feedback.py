@@ -514,6 +514,7 @@ class Failures(PrFeedbackTest):
         result = self.run_plugin()
         self.assertEqual(result.returncode, 1)
         (self.gt_home / "FAIL").unlink()
+        (self.gt_home / "calls.jsonl").unlink()
         self.run_plugin(now=NOW + timedelta(minutes=30))
         self.assertEqual(len(self.mails(GIGI)), 1)
 
