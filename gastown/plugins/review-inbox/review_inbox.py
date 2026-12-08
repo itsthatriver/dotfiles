@@ -18,9 +18,10 @@ dog makes the Linear calls this script prints and saves their results.
                                     in a row.
     review_inbox.py adopt <pr> <RIV-N>  Records the issue a dead run created.
     review_inbox.py retry <pr>      Releases a held create so the next run files it.
-    review_inbox.py pre-reviewed <RIV-N|pr>
-                                    Records that phagey's pre-review is on the issue, so
-                                    the 3-hour reminder is not sent.
+    review_inbox.py pre-reviewed <RIV-N|pr> [head]
+                                    Records that phagey's pre-review of that head (a
+                                    prefix is enough; all of the PR's when omitted) is
+                                    on the issue, so no 3-hour reminder is sent.
 
 Every new request, new push after River's review, and re-request mails
 PRE_REVIEWER to pre-review it (see gastown/briefs/pre-review.md). One still not
@@ -428,7 +429,7 @@ def pre_review_mail(record: dict, request: dict) -> dict:
     lines += [
         "",
         "When it is on the issue, record it so no reminder is sent:",
-        f"  python3 ~/gt/plugins/review-inbox/review_inbox.py pre-reviewed {record['riv']}",
+        f"  python3 ~/gt/plugins/review-inbox/review_inbox.py pre-reviewed {record['riv']} {request['head']}",
     ]
     return {
         "to": PRE_REVIEWER,
@@ -448,7 +449,7 @@ def pre_review_reminder(record: dict, request: dict) -> dict:
                 record["url"],
                 "",
                 "When the pre-review is on the issue:",
-                f"  python3 ~/gt/plugins/review-inbox/review_inbox.py pre-reviewed {record['riv']}",
+                f"  python3 ~/gt/plugins/review-inbox/review_inbox.py pre-reviewed {record['riv']} {request['head']}",
             ]
         ),
     }
@@ -632,22 +633,26 @@ def command_retry(key: str) -> str:
     return f"review-inbox: {key} released; the next run files it"
 
 
-def command_pre_reviewed(target: str) -> str:
+def command_pre_reviewed(target: str, head: str | None = None) -> str:
+    """Mark a PR's pre-review requests done: only the one for head when given, so
+    finishing an older head can't acknowledge a newer push."""
     state = load_state()
-    matches = [
-        record
-        for key, record in state["prs"].items()
-        if target in (key, record.get("riv")) and record.get("pre_review")
-    ]
-    if not matches:
-        raise ReviewInboxError(f"no tracked PR or issue with a pre-review: {target}")
-    for record in matches:
-        record["pre_review"] = [
-            {**request, "done": True} for request in record["pre_review"]
-        ]
+    recorded = []
+    for key, record in state["prs"].items():
+        if target not in (key, record.get("riv")):
+            continue
+        for request in record.get("pre_review", []):
+            if head is None or request["head"].startswith(head):
+                request["done"] = True
+                recorded.append(
+                    f"{key} ({record.get('riv')}) head {request['head'][:7]}"
+                )
+    if not recorded:
+        raise ReviewInboxError(
+            f"no pre-review request for {target}" + (f" at head {head}" if head else "")
+        )
     save_state(state)
-    recorded = ", ".join(f"{r['key']} ({r.get('riv')})" for r in matches)
-    return f"review-inbox: pre-review recorded for {recorded}"
+    return f"review-inbox: pre-review recorded for {', '.join(recorded)}"
 
 
 def run_in_progress() -> bool:
@@ -853,8 +858,8 @@ def main(argv: list[str]) -> int:
                 print(command_fail(reason or "unspecified"))
             elif command == "adopt" and len(argv) == 4:
                 print(command_adopt(argv[2], argv[3]))
-            elif command == "pre-reviewed" and len(argv) == 3:
-                print(command_pre_reviewed(argv[2]))
+            elif command == "pre-reviewed" and len(argv) in (3, 4):
+                print(command_pre_reviewed(*argv[2:]))
             elif command == "retry" and len(argv) == 3:
                 print(command_retry(argv[2]))
             else:

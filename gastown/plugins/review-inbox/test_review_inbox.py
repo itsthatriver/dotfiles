@@ -500,6 +500,40 @@ class PreReview(ReviewInboxTest):
             self.run_once()
         self.assertEqual(self.overdue(), [])
 
+    def test_recording_an_older_head_does_not_complete_a_newer_request(self):
+        self.deliver_for_real()
+        self.github(pull())
+        with self.at("2026-12-08T10:00:00Z"):
+            self.run_once()
+        self.github(pull(requested=False, reviews=[review("r1", commit="h1")]))
+        self.run_once()
+        self.github(
+            pull(requested=False, reviews=[review("r1", commit="h1")], head="h2")
+        )
+        with self.at("2026-12-08T11:00:00Z"):
+            self.run_once()
+        # phagey was still finishing h1 when h2 was mailed.
+        self.inbox.command_pre_reviewed(KEY, "h1")
+        with self.at("2026-12-08T14:01:00Z"):
+            self.run_once()
+        [late] = self.overdue()
+        self.assertIn("head h2", late["args"][4])
+
+    def test_the_mails_name_the_head_to_record(self):
+        self.deliver_for_real()
+        self.github(pull())
+        self.run_once()
+        self.assertIn("pre-reviewed RIV-12 h1", self.requests()[0]["stdin"])
+
+    def test_a_short_head_matches_and_an_unknown_head_is_an_error(self):
+        self.deliver_for_real()
+        self.github(pull(head="abcdef1234567890"))
+        self.run_once()
+        self.inbox.command_pre_reviewed("RIV-12", "abcdef1")
+        self.assertTrue(self.record()["pre_review"][0]["done"])
+        with self.assertRaises(self.inbox.ReviewInboxError):
+            self.inbox.command_pre_reviewed("RIV-12", "ffffff")
+
     def test_a_push_after_a_recorded_pre_review_starts_a_new_wait(self):
         self.deliver_for_real()
         self.github(pull())

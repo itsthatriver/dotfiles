@@ -138,7 +138,8 @@ Do not escalate on failure; `review_inbox.py` owns escalation.
   issue description, so the description is phagey's after create; later changes
   still arrive as comments. If a request isn't recorded as pre-reviewed 3 hours
   after the mail, phagey gets one `pre-review overdue:` mail. It is recorded with
-  `review_inbox.py pre-reviewed <RIV-N>` (state only, no Linear read). A PR that
+  `review_inbox.py pre-reviewed <RIV-N> <head>` (the mail prints it; state only, no
+  Linear read, and only that head is acknowledged). A PR that
   finishes is not reminded about. Dogs never run `pre-reviewed`.
   Large or risky PRs no longer mail `monorepo/crew/gigi` for a preliminary review;
   the pre-review covers every request.
