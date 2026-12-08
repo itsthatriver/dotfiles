@@ -649,30 +649,27 @@ class FetchCap(RelayTest):
         os.environ["RIV_RELAY_MAX_FETCH"] = str(value)
         self.env["RIV_RELAY_MAX_FETCH"] = str(value)
 
-    def test_check_asks_for_at_most_the_cap_newest_change_first(self):
+    def test_check_asks_for_the_oldest_unread_change_first(self):
         self.cap(2)
         lines = [
             "RIV-3 2026-10-21T12:00:00.000Z",
             "RIV-1 2026-10-21T10:00:00.000Z",
             "RIV-2 2026-10-21T11:00:00.000Z",
         ]
-        self.assertEqual(fetched(self.relay.command_check(lines)), ["RIV-3", "RIV-2"])
+        self.assertEqual(fetched(self.relay.command_check(lines)), ["RIV-1", "RIV-2"])
 
-    def test_the_issues_read_does_not_reach_back_over_the_deferred_backlog(self):
-        # list_issues returns newest first, so a read bounded by the batch's
-        # oldest change also returns every newer issue. Fetching the newest
-        # changes first keeps that window to the batch, however big the backlog.
+    def test_the_issues_read_reaches_back_to_the_oldest_issue_in_the_batch(self):
+        # list_issues returns newest first and stops at its bound, so the bound
+        # must sit before the oldest issue of the batch or that issue is missing.
         self.cap(3)
-        hours = range(10)
-        lines = [f"RIV-{n} 2026-12-08T{10 + n:02d}:00:00.000Z" for n in hours]
+        lines = [f"RIV-{n} 2026-12-08T{10 + n:02d}:00:00.000Z" for n in range(10)]
         answer = self.relay.command_check(lines)
-        self.assertEqual(fetched(answer), ["RIV-9", "RIV-8", "RIV-7"])
+        self.assertEqual(fetched(answer), ["RIV-0", "RIV-1", "RIV-2"])
         (issues_line,) = [
             line for line in answer.splitlines() if line.startswith("ISSUES ")
         ]
         bound = json.loads(issues_line.removeprefix("ISSUES "))["updatedAt"]
-        newest_deferred = "2026-12-08T16:00:00Z"  # RIV-6, the newest issue left out
-        self.assertGreater(bound, newest_deferred)
+        self.assertLess(bound, "2026-12-08T10:00:00Z")
 
     def test_deferred_issues_hold_the_cursor_and_relay_on_the_next_run(self):
         before = [
@@ -701,6 +698,124 @@ class FetchCap(RelayTest):
         self.assertEqual(len(set(subjects)), 3)
         self.assertGreater(self.state()["cursor"], cursor)
         self.assertEqual(self.run_once(*after), "NOTHING_CHANGED")
+
+
+class CarryOver(RelayTest):
+    """An issue that changed but didn't fit this run's batch waits its turn: the
+    oldest unread change goes first, a later edit doesn't lose its place, and
+    one still unread after UNREAD_REPORT_AFTER_RUNS runs is mailed once."""
+
+    def cap(self, value):
+        os.environ["RIV_RELAY_MAX_FETCH"] = str(value)
+        self.env["RIV_RELAY_MAX_FETCH"] = str(value)
+
+    def changed(self, n, hour, body="phagey: look at this"):
+        stamp = f"2099-01-02T{hour:02d}:00:00.000Z"
+        return issue(
+            ident=f"RIV-{n}",
+            updated_at=stamp,
+            comments=[comment(f"c{n}", body, stamp)] if body else [],
+        )
+
+    def known(self, *numbers):
+        self.baseline(
+            *[
+                issue(ident=f"RIV-{n}", updated_at="2099-01-01T00:00:00.000Z")
+                for n in numbers
+            ]
+        )
+
+    def test_an_old_unread_issue_is_read_before_newer_churn(self):
+        self.known(1, 2, 3, 4, 5, 6)
+        self.cap(2)
+        churn = [self.changed(n, 10 + n) for n in range(2, 7)]
+        self.run_once(self.changed(1, 9), *churn)
+        self.assertIn("RIV-1", self.subjects()[0])
+
+    def test_issues_drain_oldest_first_across_runs(self):
+        self.known(1, 2, 3, 4, 5)
+        self.cap(2)
+        everything = [self.changed(n, 10 + n) for n in range(1, 6)]
+        for _ in range(3):
+            self.run_once(*everything)
+        order = [s.split("RIV-")[1][0] for s in self.subjects()]
+        self.assertEqual(order, ["1", "2", "3", "4", "5"])
+
+    def test_a_later_edit_does_not_lose_an_issues_place(self):
+        self.known(1, 2, 3)
+        self.cap(1)
+        self.run_once(self.changed(1, 10), self.changed(2, 11), self.changed(3, 13))
+        # RIV-2 is edited again after RIV-3 changed, but it has waited longer.
+        self.run_once(
+            self.changed(1, 10),
+            self.changed(2, 11),
+            self.changed(3, 13),
+            self.changed(2, 14),
+        )
+        self.assertIn("RIV-2", self.subjects()[1])
+
+    def test_state_tracks_what_is_waiting_and_for_how_many_runs(self):
+        self.known(1, 2, 3)
+        self.cap(1)
+        everything = [self.changed(n, 10 + n, body=None) for n in (1, 2, 3)]
+        self.run_once(*everything)
+        waiting = self.state()["waiting"]
+        self.assertEqual(sorted(waiting), ["RIV-2", "RIV-3"])
+        self.assertEqual(waiting["RIV-3"]["runs"], 1)
+        self.run_once(*everything)
+        self.assertEqual(self.state()["waiting"]["RIV-3"]["runs"], 2)
+        self.run_once(*everything)
+        self.assertEqual(self.state()["waiting"], {})
+
+    def test_an_issue_still_unread_after_the_limit_is_mailed_once(self):
+        limit = self.relay.UNREAD_REPORT_AFTER_RUNS
+        numbers = range(1, limit + 3)
+        self.known(*numbers)
+        self.cap(1)
+        everything = [self.changed(n, 10 + n, body=None) for n in numbers]
+        for run in range(1, limit + 3):
+            self.run_once(*everything)
+            reports = [s for s in self.subjects() if "still unread" in s]
+            self.assertEqual(len(reports), 1 if run >= limit else 0, f"run {run}")
+        [report] = [m for m in self.mails() if "still unread" in str(m["args"])]
+        self.assertEqual(report["args"][2], "monorepo/crew/phagey")
+        self.assertIn(f"RIV-{limit + 1}", report["stdin"])
+        self.assertIn(f"RIV-{limit + 2}", report["stdin"])
+        self.assertNotIn("RIV-1\n", report["stdin"])
+
+    def test_a_failed_report_is_retried(self):
+        limit = self.relay.UNREAD_REPORT_AFTER_RUNS
+        numbers = range(1, limit + 2)
+        self.known(*numbers)
+        self.cap(1)
+        everything = [self.changed(n, 10 + n, body=None) for n in numbers]
+        for _ in range(limit - 1):
+            self.run_once(*everything)
+        (self.gt_home / "FAIL").touch()
+        with self.assertRaises(self.relay.RelayError):
+            self.run_once(*everything)
+        (self.gt_home / "FAIL").unlink()
+        self.run_once(*everything)
+        self.assertEqual(len([s for s in self.subjects() if "still unread" in s]), 1)
+
+    def test_the_report_is_logged_not_sent_in_a_dry_run(self):
+        limit = self.relay.UNREAD_REPORT_AFTER_RUNS
+        numbers = range(1, limit + 2)
+        self.cap(1)
+        everything = [self.changed(n, 10 + n, body=None) for n in numbers]
+        for _ in range(limit + 1):
+            self.run_once(*everything)
+        self.assertEqual(self.mails(), [])
+        self.assertIn("still unread", self.dry_run_log())
+
+    def test_a_state_file_from_before_carry_over_still_loads(self):
+        self.known(1, 2)
+        state = self.state()
+        state.pop("waiting", None)
+        (self.home / "state.json").write_text(json.dumps(state))
+        self.cap(1)
+        self.run_once(self.changed(1, 10), self.changed(2, 11))
+        self.assertEqual(list(self.state()["waiting"]), ["RIV-2"])
 
 
 class RunLease(RelayTest):
