@@ -9,12 +9,16 @@ The riv-relay dog reads Linear through the Arcade gateway (only an LLM session
 can call it) and hands what it read to this script, which owns every decision:
 what changed, what to relay, who receives it, and what state to keep.
 
-    relay.py check           stdin: one "<identifier> <updated_at>" line per
-                             RIV issue. Prints NOTHING_CHANGED, or
-                             FETCH <identifier>... for issues to read in full.
-    relay.py relay           Reads each fetched issue's snapshot (the
-                             Linear.get_issue result in pending/<identifier>.json
-                             and every Linear.list_comments page in
+    relay.py listing         Prints the Linear.list_issues inputs for this
+                             run's RIV listing.
+    relay.py check           stdin: one "<identifier> <updatedAt> <uuid>" line
+                             per RIV issue. Prints NOTHING_CHANGED, or
+                             FETCH <identifier>... followed by the inputs of
+                             every read to make (ISSUES, ISSUE, COMMENTS lines).
+    relay.py relay           Reads each fetched issue's snapshot (the ISSUES
+                             pages in pending/issues-<n>.json, the get_issue
+                             result in pending/<identifier>.json and every
+                             list_comments page in
                              pending/<identifier>.comments-<n>.json), then logs
                              (dry run) or sends the mails.
     relay.py fail <reason>   Records a failed run; escalates on the 5th in a row.
@@ -76,6 +80,13 @@ ESCALATE_AFTER_FAILURES = 5
 # Longer than any run takes; a lease this old belongs to a run that died.
 RUN_LEASE_TTL = timedelta(minutes=20)
 EPOCH = "1970-01-01T00:00:00.000Z"
+# The gateway caches reads with byte-identical arguments (for at least a
+# minute), so every read varies an argument by run start without changing what
+# it returns. The listing reaches back a year, which still covers all of RIV
+# (started October 2026).
+LISTING_LOOKBACK = timedelta(days=365)
+LISTING_FIELDS = ["id", "uuid", "updatedAt"]
+ISSUE_FIELDS = ["id", "uuid", "updatedAt", "title", "url", "status", "labels"]
 
 MENTION = re.compile(r"(?<![\w@])@(" + "|".join(KNOWN_CREW) + r")\b", re.IGNORECASE)
 # River's decision (RIV-199 Q11): a comment is for an agent only when it opens
@@ -103,6 +114,60 @@ def format_time(moment: datetime) -> str:
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def gateway_time(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_minute(start: datetime) -> int:
+    return int(start.timestamp()) // 60
+
+
+def comments_limit(start: datetime) -> int:
+    """90 to 100, different for runs a minute apart."""
+    return 100 - run_minute(start) % 11
+
+
+def bound_offset(start: datetime) -> timedelta:
+    """1 second to 24 minutes, different for runs a minute apart."""
+    return timedelta(seconds=1 + run_minute(start) % 1440)
+
+
+def listing_inputs(start: datetime) -> dict:
+    return {
+        "team": "RIV",
+        "updatedAt": gateway_time(start - LISTING_LOOKBACK),
+        "fields": LISTING_FIELDS,
+        "limit": 50,
+    }
+
+
+def fetch_reads(
+    batch: list[str], listing: dict, uuids: dict, start: datetime
+) -> list[str]:
+    """The reads for one run's batch, each with inputs no other run repeats.
+
+    Title, status and labels come from list_issues (its updatedAt bound sits
+    just before the oldest change, so every batch issue is in it). get_issue
+    is still needed for the full description, which list_issues truncates; its
+    only argument alternates between the identifier and the UUID.
+    """
+    oldest = min(parse_time(listing[ident]) for ident in batch)
+    issues = {
+        "team": "RIV",
+        "updatedAt": gateway_time(oldest - bound_offset(start)),
+        "fields": ISSUE_FIELDS,
+        "limit": 50,
+    }
+    lines = [f"ISSUES {json.dumps(issues)}"]
+    for ident in batch:
+        by_uuid = run_minute(start) % 2 and uuids.get(ident)
+        issue_id = uuids[ident] if by_uuid else ident
+        comments = {"issueId": ident, "limit": comments_limit(start)}
+        lines.append(f"ISSUE {ident} {json.dumps({'id': issue_id})}")
+        lines.append(f"COMMENTS {ident} {json.dumps(comments)}")
+    return lines
 
 
 def lateness(created_at: str) -> str | None:
@@ -375,6 +440,10 @@ def release_run() -> None:
     RUN_LEASE.unlink(missing_ok=True)
 
 
+def command_listing() -> str:
+    return json.dumps(listing_inputs(now()))
+
+
 def command_check(lines: list[str]) -> str:
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     with LOCK_FILE.open("w") as lock:
@@ -394,13 +463,15 @@ def command_check(lines: list[str]) -> str:
 
 def check_listing(lines: list[str]) -> str:
     state = load_state()
-    listing = {}
+    listing, uuids = {}, {}
     for line in lines:
         fields = line.split()
         if len(fields) < 2:
             continue
         parse_time(fields[1])
         listing[fields[0]] = fields[1]
+        if len(fields) > 2:
+            uuids[fields[0]] = fields[2]
     if not listing:
         raise RelayError(
             "check got no '<identifier> <updated_at>' lines; the Linear read returned nothing usable"
@@ -423,7 +494,8 @@ def check_listing(lines: list[str]) -> str:
     batch = [ident for _, ident in changed[: max_fetch()]]
     if batch:
         BATCH_FILE.write_text(" ".join(batch))
-        return "FETCH " + " ".join(batch)
+        reads = fetch_reads(batch, listing, uuids, now())
+        return "\n".join(["FETCH " + " ".join(batch), *reads])
     LISTING_FILE.unlink()
     end_failure_streak(state)
     save_state(state)
@@ -446,8 +518,25 @@ def comment_pages(ident: str) -> list[Path]:
     return sorted(pages, key=lambda page: int(page.stem.rsplit("-", 1)[1]))
 
 
+def listed_issue(ident: str) -> dict:
+    """The issue as this run's ISSUES list_issues read returned it."""
+    for page in PENDING_DIR.glob("issues-*.json"):
+        result = read_result(page)
+        if not isinstance(result.get("issues"), list):
+            raise RelayError(f"{page.name} has no issues list")
+        for found in result["issues"]:
+            if found.get("id") == ident:
+                return found
+    raise RelayError(f"check asked for {ident} but no issues-<n>.json lists it")
+
+
 def read_snapshot(ident: str) -> dict:
-    """The issue and all its comments, in the shape the rest of relay.py uses."""
+    """The issue and all its comments, in the shape the rest of relay.py uses.
+
+    Everything but the description comes from list_issues and list_comments,
+    whose arguments vary per run; get_issue's may repeat, so its result can be
+    a cached copy.
+    """
     snapshot = PENDING_DIR / f"{ident}.json"
     if not snapshot.exists():
         raise RelayError(f"check asked for {ident} but {snapshot} was not written")
@@ -464,7 +553,8 @@ def read_snapshot(ident: str) -> dict:
         comments += result["comments"]
     if result.get("hasNextPage"):
         raise RelayError(f"{pages[-1].name} says more comments remain unread")
-    found = read_result(snapshot)
+    found = listed_issue(ident)
+    description = read_result(snapshot).get("description") or ""
     try:
         return {
             "identifier": found["id"],
@@ -473,7 +563,7 @@ def read_snapshot(ident: str) -> dict:
             "updated_at": found["updatedAt"],
             "state": {"name": found.get("status") or "unknown"},
             "labels": found.get("labels") or [],
-            "description": found.get("description") or "",
+            "description": description,
             "comments": [
                 {
                     "id": comment["id"],
@@ -537,6 +627,8 @@ def command_relay() -> str:
             state["cursor"] = max(cursor, format_time(newest - CURSOR_OVERLAP))
         LISTING_FILE.unlink()
         BATCH_FILE.unlink(missing_ok=True)
+        for page in PENDING_DIR.glob("issues-*.json"):
+            page.unlink()
         end_failure_streak(state)
         save_state(state)
         release_run()
@@ -564,7 +656,9 @@ def command_fail(reason: str) -> str:
 def main(argv: list[str]) -> int:
     command = argv[1] if len(argv) > 1 else ""
     try:
-        if command == "check":
+        if command == "listing":
+            print(command_listing())
+        elif command == "check":
             print(command_check(sys.stdin.read().splitlines()))
         elif command == "relay":
             print(command_relay())

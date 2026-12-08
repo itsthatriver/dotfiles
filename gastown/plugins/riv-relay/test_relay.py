@@ -15,6 +15,26 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SIGNATURE = "\\~ Δ Delta, downstream of River"
 RIVER_LINEAR_ID = "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"
+ISSUE_FIELDS = ("id", "uuid", "updatedAt", "title", "url", "status", "labels")
+
+
+def fetched(answer):
+    """The identifiers on check's FETCH line."""
+    return answer.splitlines()[0].split()[1:]
+
+
+def reads(answer):
+    """check's read lines after FETCH, keyed like ("COMMENTS", "RIV-9")."""
+    found = {}
+    for line in answer.splitlines()[1:]:
+        kind, rest = line.split(" ", 1)
+        if kind == "ISSUES":
+            found[(kind,)] = json.loads(rest)
+        else:
+            ident, inputs = rest.split(" ", 1)
+            found[(kind, ident)] = json.loads(inputs)
+    return found
+
 
 FAKE_GT = textwrap.dedent(
     """\
@@ -129,19 +149,25 @@ class RelayTest(unittest.TestCase):
 
     def run_once(self, *issues):
         """One dog run: check the listing, then relay the issues it asks for."""
-        lines = [f"{i['id']} {i['updatedAt']}" for i in issues]
+        lines = [f"{i['id']} {i['updatedAt']} {i['uuid']}" for i in issues]
         answer = self.relay.command_check(lines)
         if answer == "NOTHING_CHANGED":
             return answer
         for item in issues:
-            if item["id"] in answer.split()[1:]:
+            if item["id"] in fetched(answer):
                 self.write_snapshot(item)
         return self.relay.command_relay()
 
     def write_snapshot(self, item, page_size=None, wrap=lambda result: result):
-        """What the dog saves: the get_issue result, then each list_comments page."""
+        """What the dog saves: the issue as the ISSUES list_issues call returns
+        it, the get_issue result, then each list_comments page."""
         pending = self.home / "pending"
         found = {k: v for k, v in item.items() if k != "comments"}
+        listed = {k: found[k] for k in ISSUE_FIELDS}
+        number = len(list(pending.glob("issues-*.json"))) + 1
+        (pending / f"issues-{number}.json").write_text(
+            json.dumps(wrap({"issues": [listed], "hasNextPage": False}))
+        )
         (pending / f"{item['id']}.json").write_text(json.dumps(wrap(found)))
         comments = item["comments"]
         size = page_size or max(1, len(comments))
@@ -606,7 +632,7 @@ class FetchCap(RelayTest):
             "RIV-1 2026-10-21T10:00:00.000Z",
             "RIV-2 2026-10-21T11:00:00.000Z",
         ]
-        self.assertEqual(self.relay.command_check(lines), "FETCH RIV-1 RIV-2")
+        self.assertEqual(fetched(self.relay.command_check(lines)), ["RIV-1", "RIV-2"])
 
     def test_deferred_issues_hold_the_cursor_and_relay_on_the_next_run(self):
         before = [
@@ -850,7 +876,7 @@ class GatewayShapes(RelayTest):
 
     def fetch(self, item, **snapshot):
         answer = self.relay.command_check([f"{item['id']} {item['updatedAt']}"])
-        self.assertEqual(answer, f"FETCH {item['id']}")
+        self.assertEqual(fetched(answer), [item["id"]])
         self.write_snapshot(item, **snapshot)
         return self.relay.command_relay()
 
@@ -888,8 +914,9 @@ class GatewayShapes(RelayTest):
     def test_an_issue_whose_comments_were_not_saved_fails_loudly(self):
         later = self.changed(comment("c1", "phagey: go", "2026-10-21T10:51:00.000Z"))
         self.relay.command_check([f"RIV-9 {later['updatedAt']}"])
-        found = {k: v for k, v in later.items() if k != "comments"}
-        (self.home / "pending" / "RIV-9.json").write_text(json.dumps(found))
+        self.write_snapshot(later)
+        for page in (self.home / "pending").glob("RIV-9.comments-*.json"):
+            page.unlink()
         with self.assertRaises(self.relay.RelayError):
             self.relay.command_relay()
         self.assertEqual(self.mails(), [])
@@ -935,6 +962,107 @@ class GatewayShapes(RelayTest):
             )
         )
         self.assertEqual(self.mails(), [])
+
+
+class FreshReads(RelayTest):
+    """The gateway caches reads with byte-identical arguments, so no two runs
+    may make the same read; each varies an argument without changing what the
+    read returns."""
+
+    START = "2026-12-08T20:00:00.000Z"
+    MINUTE_LATER = "2026-12-08T20:01:00.000Z"
+    LINES = ["RIV-9 2026-12-08T19:58:30.250Z uuid-RIV-9"]
+
+    def listing_at(self, stamp):
+        self.set_clock(stamp)
+        return json.loads(self.relay.command_listing())
+
+    def reads_at(self, stamp):
+        self.set_clock(stamp)
+        answer = self.relay.command_check(self.LINES)
+        self.relay.command_fail("test: end the run without relaying")
+        return reads(answer)
+
+    def test_the_listing_differs_a_minute_apart(self):
+        self.assertNotEqual(
+            self.listing_at(self.START), self.listing_at(self.MINUTE_LATER)
+        )
+
+    def test_the_listing_reaches_back_a_year_so_it_still_covers_all_of_riv(self):
+        self.assertEqual(
+            self.listing_at(self.START),
+            {
+                "team": "RIV",
+                "updatedAt": "2025-12-08T20:00:00Z",
+                "fields": ["id", "uuid", "updatedAt"],
+                "limit": 50,
+            },
+        )
+
+    def test_every_fetch_read_differs_a_minute_apart(self):
+        first, second = self.reads_at(self.START), self.reads_at(self.MINUTE_LATER)
+        self.assertEqual(
+            set(first), {("ISSUES",), ("ISSUE", "RIV-9"), ("COMMENTS", "RIV-9")}
+        )
+        for key in first:
+            self.assertNotEqual(first[key], second[key], key)
+
+    def test_the_issues_read_still_covers_every_issue_fetched(self):
+        for stamp in (self.START, self.MINUTE_LATER, "2026-12-08T23:59:00.000Z"):
+            bound = self.reads_at(stamp)[("ISSUES",)]["updatedAt"]
+            self.assertLess(bound, "2026-12-08T19:58:30.250Z")
+            self.assertEqual(self.reads_at(stamp)[("ISSUES",)]["team"], "RIV")
+
+    def test_the_comment_limit_stays_between_90_and_100(self):
+        limits = {
+            self.reads_at(f"2026-12-08T20:{minute:02d}:00.000Z")[("COMMENTS", "RIV-9")][
+                "limit"
+            ]
+            for minute in range(30)
+        }
+        self.assertEqual(limits, set(range(90, 101)))
+
+    def test_get_issue_alternates_between_identifier_and_uuid(self):
+        ids = {
+            self.reads_at(stamp)[("ISSUE", "RIV-9")]["id"]
+            for stamp in (self.START, self.MINUTE_LATER)
+        }
+        self.assertEqual(ids, {"RIV-9", "uuid-RIV-9"})
+
+    def test_listing_lines_without_a_uuid_get_the_identifier(self):
+        self.set_clock(self.MINUTE_LATER)
+        answer = self.relay.command_check(["RIV-9 2026-12-08T19:58:30.250Z"])
+        self.assertEqual(reads(answer)[("ISSUE", "RIV-9")], {"id": "RIV-9"})
+
+    def test_title_status_and_labels_come_from_the_issues_read(self):
+        # get_issue may be cached; only its description is used.
+        self.baseline(issue())
+        later = issue(
+            updated_at="2026-10-21T11:00:00.000Z",
+            labels=["agent:gigi"],
+            comments=[comment("c1", "phagey: go", "2026-10-21T10:51:00.000Z")],
+        )
+        self.relay.command_check([f"RIV-9 {later['updatedAt']}"])
+        self.write_snapshot(later)
+        stale = dict(later, labels=[], status="Backlog", title="Old title")
+        stale.pop("comments")
+        (self.home / "pending" / "RIV-9.json").write_text(json.dumps(stale))
+        self.relay.command_relay()
+        mail = self.mails()[0]
+        self.assertEqual(mail["args"][2], "monorepo/crew/gigi")
+        self.assertIn("Title of RIV-9", mail["stdin"])
+        self.assertIn("(Todo)", mail["stdin"])
+
+    def test_an_issue_missing_from_the_issues_read_fails_loudly(self):
+        self.baseline(issue())
+        later = issue(updated_at="2026-10-21T11:00:00.000Z")
+        self.relay.command_check([f"RIV-9 {later['updatedAt']}"])
+        self.write_snapshot(later)
+        (self.home / "pending" / "issues-1.json").write_text(
+            json.dumps({"issues": [], "hasNextPage": False})
+        )
+        with self.assertRaises(self.relay.RelayError):
+            self.relay.command_relay()
 
 
 if __name__ == "__main__":
