@@ -77,6 +77,9 @@ CURSOR_OVERLAP = timedelta(minutes=5)
 # "go" acted on as if new would redo work.
 LATE_AFTER = timedelta(hours=1)
 ESCALATE_AFTER_FAILURES = 5
+# A changed issue the batch left out waits for the next run. One still unread
+# after this many runs is mailed to DEFAULT_RECIPIENT once; it is still read.
+UNREAD_REPORT_AFTER_RUNS = 6
 # Longer than any run takes; a lease this old belongs to a run that died.
 RUN_LEASE_TTL = timedelta(minutes=20)
 EPOCH = "1970-01-01T00:00:00.000Z"
@@ -194,7 +197,7 @@ def load_state() -> dict:
     # A fresh dry run replays all history so it can be checked against what
     # actually happened; fresh delivery starts from now so nothing old is sent.
     start = EPOCH if is_dry_run() else format_time(datetime.now(timezone.utc))
-    return {"cursor": start, "consecutive_failures": 0, "issues": {}}
+    return {"cursor": start, "consecutive_failures": 0, "issues": {}, "waiting": {}}
 
 
 def save_state(state: dict) -> None:
@@ -485,18 +488,25 @@ def check_listing(lines: list[str]) -> str:
     LISTING_FILE.write_text(
         "".join(f"{ident} {stamp}\n" for ident, stamp in listing.items())
     )
-    # Newest change first: list_issues returns newest first, so the ISSUES read
-    # (bounded by the batch's oldest change) then covers only the batch and not
-    # the whole backlog behind it.
-    changed = sorted(
-        (
-            (parse_time(stamp), ident)
-            for ident, stamp in listing.items()
-            if needs_fetch(state["issues"], ident, stamp)
-        ),
-        reverse=True,
-    )
-    batch = [ident for _, ident in changed[: max_fetch()]]
+    # Oldest unread change first, so an issue can't be starved by newer churn. Each
+    # waits at the position it first changed in, even if it is edited again. The
+    # ISSUES read's bound then reaches back over everything newer than the oldest
+    # issue in the batch; list_issues pages through that.
+    changed = {
+        ident: stamp
+        for ident, stamp in listing.items()
+        if needs_fetch(state["issues"], ident, stamp)
+    }
+    waiting = state.setdefault("waiting", {})
+    for ident in [i for i in waiting if i not in changed]:
+        del waiting[ident]
+    for ident, stamp in changed.items():
+        waiting.setdefault(ident, {"since": stamp, "runs": 0, "reported": False})
+    queue = sorted(changed, key=lambda i: (parse_time(waiting[i]["since"]), i))
+    batch = queue[: max_fetch()]
+    for ident in queue[max_fetch() :]:
+        waiting[ident]["runs"] += 1
+    save_state(state)
     if batch:
         BATCH_FILE.write_text(" ".join(batch))
         reads = fetch_reads(batch, listing, uuids, now())
@@ -583,6 +593,39 @@ def read_snapshot(ident: str) -> dict:
         raise RelayError(f"{ident} snapshot has no {missing} field") from None
 
 
+def report_unread(state: dict) -> None:
+    """Mail DEFAULT_RECIPIENT once about issues left waiting for too many runs.
+    They are still read, oldest first; this only says the backlog isn't draining."""
+    overdue = {
+        ident: entry
+        for ident, entry in state["waiting"].items()
+        if entry["runs"] >= UNREAD_REPORT_AFTER_RUNS and not entry["reported"]
+    }
+    if not overdue:
+        return
+    lines = [
+        f"{len(overdue)} RIV issue(s) changed and are still unread after "
+        f"{UNREAD_REPORT_AFTER_RUNS} runs, because each run reads at most {max_fetch()}.",
+        "They are read oldest first; a River comment on one is relayed late.",
+        "",
+        *(
+            f"{ident}: waiting since {entry['since']}, left out of {entry['runs']} runs"
+            for ident, entry in sorted(overdue.items())
+        ),
+    ]
+    deliver(
+        {
+            "to": DEFAULT_RECIPIENT,
+            "subject": f"riv-relay: {len(overdue)} issue(s) still unread after {UNREAD_REPORT_AFTER_RUNS} runs",
+            "body": "\n".join(lines),
+        },
+        None,
+    )
+    for entry in overdue.values():
+        entry["reported"] = True
+    save_state(state)
+
+
 def command_relay() -> str:
     if not LISTING_FILE.exists():
         raise RelayError("relay ran without a listing; run check first")
@@ -622,9 +665,12 @@ def command_relay() -> str:
             record["thread_root"] = progress.get("thread_root")
             issues[ident] = record
             save_state(state)
+            state.setdefault("waiting", {}).pop(ident, None)
+            save_state(state)
             (PENDING_DIR / f"{ident}.json").unlink()
             for page in comment_pages(ident):
                 page.unlink()
+        report_unread(state)
         # A deferred issue is read in a later run against this same cursor, so a
         # new issue's recent comments aren't mistaken for history.
         if not deferred:

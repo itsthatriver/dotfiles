@@ -86,7 +86,7 @@ LISTING
   fetch, write snapshots, or run `relay`/`fail`. You are done.
 - `FETCH RIV-3 RIV-5 ...` followed by `ISSUES`, `ISSUE` and `COMMENTS`
   lines: go to Step 3 with exactly those identifiers and lines.
-  The list holds at most 6 issues (`RIV_RELAY_MAX_FETCH`), newest change first.
+  The list holds at most 6 issues (`RIV_RELAY_MAX_FETCH`), oldest unread change first.
   Fetch only those; any others wait for the next run, and the relay holds its
   cursor until the backlog is drained. Never fetch more than you were given.
 - Exit code not 0: `relay.py` already counted the failure. Go to Record Result
@@ -185,3 +185,17 @@ is copied into the mail. Follow-ups on the same issue reply to its first mail.
 
 State lives in `~/gt/.runtime/riv-relay/state.json` and is written only after
 each mail is sent (or logged), so a failed send is retried next run.
+
+**Unread issues wait their turn.** A run reads at most 6 changed issues. The
+rest stay changed-and-unread, and the relay holds its cursor until none are
+left. They are read **oldest unread change first**: newest-first (the order #27
+used) let more than 6 newer changes per run starve an older issue, so a River
+comment on it was relayed 2.6 hours late on 2026-12-08. State keeps a `waiting`
+entry per unread issue with the time it first changed (`since`), which a later
+edit does not move, and how many runs left it out (`runs`). The `ISSUES` read's
+bound now sits before the oldest issue in the batch, so it pages through every
+issue changed since then (50 per page) when there is a backlog. An issue still
+unread after 6 runs gets one mail to `monorepo/crew/phagey` naming it; it is
+still read, and the mail only says the backlog isn't draining. The cap stays 6:
+runs of 6 already hit the dog's time limit on 2026-12-08, so there is no
+headroom to raise it.
