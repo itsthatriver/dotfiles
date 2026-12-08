@@ -44,6 +44,9 @@ nothing. Do not create or remove that file.
   verbatim; when paging, add only `"cursor"`. The gateway caches reads with
   identical arguments, so the script varies them each run. Never reuse inputs
   from an earlier run or write your own.
+- Make Linear reads ONE AT A TIME. Never batch or parallelize them, and never
+  repeat a read to "make sure": results come back in the order they finish and
+  don't name their issue, so a batch can't be told apart afterwards.
 - Tool results come wrapped as `{"result": "<json>"}`. Save them that way or
   unwrapped; `relay.py` reads both. If the gateway saves a large result to a
   file instead of showing it, use that file (`jq` to read it, `cp` to save it).
@@ -97,13 +100,16 @@ LISTING
 FETCH RIV-3 RIV-5
 ISSUES {"team": "RIV", "updatedAt": "...", "fields": [...], "limit": 50}
 ISSUE RIV-3 {"id": "..."}
-COMMENTS RIV-3 {"issueId": "RIV-3", "limit": 97}
+COMMENTS RIV-3 {"issueId": "RIV-3", "limit": 31}
 ISSUE RIV-5 {"id": "..."}
-COMMENTS RIV-5 {"issueId": "RIV-5", "limit": 97}
+COMMENTS RIV-5 {"issueId": "RIV-5", "limit": 31}
 ```
 
-Make each with `Arcade_UseTool` on `prod-full-suite`, using exactly the printed
-`inputs`, and save each result, complete and unedited, under
+Make the reads ONE AT A TIME, in the order printed, and save each result before
+making the next call. Never batch or parallelize them: a result doesn't name its
+issue, so results from a batch can't be matched to identifiers afterwards. Use
+`Arcade_UseTool` on `prod-full-suite` with exactly the printed `inputs`, and save
+each result, complete and unedited, under
 `~/gt/.runtime/riv-relay/pending/`:
 
 | Line | `tool_name` | Save to |
@@ -114,7 +120,8 @@ Make each with `Arcade_UseTool` on `prod-full-suite`, using exactly the printed
 
 For `ISSUES` and `COMMENTS`, while a page has `"hasNextPage": true`, call again
 with the same `inputs` plus `"cursor"` set to the page's `cursor`, and save each
-page. For example:
+page. If the gateway saved a result to a file instead of showing it, `cp` that file
+to the page's name. For example:
 
 ```bash
 cat > ~/gt/.runtime/riv-relay/pending/RIV-3.comments-1.json <<'RIV_SNAPSHOT'

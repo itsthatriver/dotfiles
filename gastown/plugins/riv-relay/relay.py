@@ -125,8 +125,9 @@ def run_minute(start: datetime) -> int:
 
 
 def comments_limit(start: datetime) -> int:
-    """90 to 100, different for runs a minute apart."""
-    return 100 - run_minute(start) % 11
+    """25 to 35, different for runs a minute apart. Small pages keep a long
+    thread's page from outgrowing what the gateway returns inline."""
+    return 35 - run_minute(start) % 11
 
 
 def bound_offset(start: datetime) -> timedelta:

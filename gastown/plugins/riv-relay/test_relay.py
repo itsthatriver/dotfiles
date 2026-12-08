@@ -1037,14 +1037,14 @@ class FreshReads(RelayTest):
             self.assertLess(bound, "2026-12-08T19:58:30.250Z")
             self.assertEqual(self.reads_at(stamp)[("ISSUES",)]["team"], "RIV")
 
-    def test_the_comment_limit_stays_between_90_and_100(self):
+    def test_the_comment_limit_stays_between_25_and_35(self):
         limits = {
             self.reads_at(f"2026-12-08T20:{minute:02d}:00.000Z")[("COMMENTS", "RIV-9")][
                 "limit"
             ]
             for minute in range(30)
         }
-        self.assertEqual(limits, set(range(90, 101)))
+        self.assertEqual(limits, set(range(25, 36)))
 
     def test_get_issue_alternates_between_identifier_and_uuid(self):
         ids = {
