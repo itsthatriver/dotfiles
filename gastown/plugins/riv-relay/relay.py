@@ -485,12 +485,16 @@ def check_listing(lines: list[str]) -> str:
     LISTING_FILE.write_text(
         "".join(f"{ident} {stamp}\n" for ident, stamp in listing.items())
     )
+    # Newest change first: list_issues returns newest first, so the ISSUES read
+    # (bounded by the batch's oldest change) then covers only the batch and not
+    # the whole backlog behind it.
     changed = sorted(
         (
             (parse_time(stamp), ident)
             for ident, stamp in listing.items()
             if needs_fetch(state["issues"], ident, stamp)
         ),
+        reverse=True,
     )
     batch = [ident for _, ident in changed[: max_fetch()]]
     if batch:
