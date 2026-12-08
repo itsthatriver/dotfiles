@@ -57,6 +57,9 @@ file instead of showing it, pass that file: `sweep.py ... < <that file>`.
   verbatim; when paging, add only `"cursor"`. The gateway caches reads with
   identical arguments, so the script varies them each run. Never reuse inputs
   from an earlier run or write your own.
+- Make Linear reads ONE AT A TIME. Never batch or parallelize them, and never
+  repeat a read to "make sure": results come back in the order they finish and
+  name neither the feed nor the issue, so a batch can't be told apart afterwards.
 
 ## Step 1: Begin
 
@@ -112,8 +115,13 @@ python3 ~/gt/plugins/phagey-sweep/sweep.py plan
 
 ## Step 3: Read each issue's comments
 
-For EACH `COMMENTS` line, call `Linear.list_comments` with exactly that line's
-`inputs` (like `{"issueId": "PLT-12", "limit": 97}`), and hand over each page:
+Work through the `COMMENTS` lines ONE AT A TIME, in order. Never batch or
+parallelize these calls: a result doesn't name its issue, so results from a batch
+can't be matched to identifiers afterwards. For each line:
+
+1. Call `Linear.list_comments` with exactly that line's `inputs` (like
+   `{"issueId": "PLT-12", "limit": 31}`).
+2. Hand over the page before making any other call:
 
 ```bash
 python3 ~/gt/plugins/phagey-sweep/sweep.py comments PLT-12 <<'PHAGEY_PAGE'
@@ -121,8 +129,16 @@ python3 ~/gt/plugins/phagey-sweep/sweep.py comments PLT-12 <<'PHAGEY_PAGE'
 PHAGEY_PAGE
 ```
 
-Page the same way, up to 4 pages per issue. Hand over every page, even one
-with no comments.
+If the gateway saved the result to a file instead of showing it, pass that file:
+
+```bash
+python3 ~/gt/plugins/phagey-sweep/sweep.py comments PLT-12 < <that file>
+```
+
+While a page has `"hasNextPage": true`, call again with the same `inputs` plus
+`"cursor"` set to the page's `cursor`, and hand over each page the same way, up
+to 16 pages per issue. Hand over every page, even one with no comments. Only
+then go on to the next `COMMENTS` line.
 
 ## Step 4: Run
 

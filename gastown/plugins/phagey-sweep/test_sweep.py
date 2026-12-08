@@ -892,14 +892,14 @@ class FreshReads(SweepTest):
         self.assertEqual(first[("COMMENTS", "PLT-7")]["issueId"], "PLT-7")
         self.assertNotEqual(first, second)
 
-    def test_the_comment_limit_stays_between_90_and_100(self):
+    def test_the_comment_limit_stays_between_25_and_35(self):
         limits = {
             reads(self.plan_at(f"2026-11-23T10:{minute:02d}:00.000Z", listed("PLT-7")))[
                 ("COMMENTS", "PLT-7")
             ]["limit"]
             for minute in range(30, 60)
         }
-        self.assertEqual(limits, set(range(90, 101)))
+        self.assertEqual(limits, set(range(25, 36)))
 
     def test_plan_skips_issues_the_earlier_bound_let_in(self):
         self.begin_at(self.START)
