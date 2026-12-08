@@ -38,7 +38,8 @@ line.
    line, not in a comment.
 3. **A decision for River is an Ask issue, never a comment.** When an item needs River to
    decide or act, file one RIV issue labelled `needs-river`, in Todo, assigned to River.
-   It holds everything she needs to answer:
+   phagey may promote it to In Progress (see RIV status lifecycle). It holds everything
+   she needs to answer:
    - **Title:** `<item>: <decision> (<default> recommended)`.
    - **Decision:** one line.
    - **Options:** each with its trade-off; mark the recommended default.
@@ -59,9 +60,10 @@ line.
    changed.
 6. **Close the loop with evidence.** When it's finished, say so where the ask was made,
    with a SHA, a link or the result. Then resolve the thread or issue if it's yours to
-   resolve. When River answers an Ask issue, the agent that acts on the answer closes it
-   and removes `needs-river` in the same step. `needs-river` is only ever on an open
-   issue that is waiting on River.
+   resolve. When River answers an Ask issue, the agent that acts on the answer moves it
+   to In Review when it starts, removing `needs-river` in the same step, and to Done when
+   it's finished. If it needs River again, the agent moves it back to Todo with
+   `needs-river`. `needs-river` is only ever on an open issue that is waiting on River.
 7. **Communicate first, then act.** Announce first, then work. Report decisions and changes
    that need someone to act promptly, and don't batch them into a later summary.
 8. **If you manage agents, you watch them.** This applies to anyone who hands out work: for
@@ -82,6 +84,22 @@ line.
 9. **Edit, don't repost.** When an Ask issue's context changes, edit its description and add
    one comment, `edited: <what changed>`, because Linear doesn't notify on edits. A
    correction never creates a new ask or a second copy of an old one.
+
+## RIV status lifecycle
+
+A RIV issue's status says where River's attention is needed. She never moves issues
+herself; the agent that acts does.
+
+| Status | Meaning |
+|--------|---------|
+| In Progress | Needs her response, and is in the top 5 most urgent. Never more than 5; phagey ranks and rebalances. |
+| Todo | Needs her response, but isn't in the top 5. |
+| In Review | She has answered, or the ball is otherwise with agents, and an agent is processing it. Remove `needs-river` when moving here. |
+| Done | Nothing more is needed from her. |
+
+If processing finds she's needed again, the issue goes back to Todo (phagey re-ranks)
+with `needs-river`. So `needs-river` is on an issue exactly when it is in Todo or
+In Progress.
 
 Agents don't sign their posts. The agent signature was retired on 2026-12-01, by direction from
 the CEO, with no replacement marker. Older posts may still carry it; leave them as they are.
