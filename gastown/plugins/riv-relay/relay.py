@@ -74,6 +74,12 @@ RUN_LEASE_TTL = timedelta(minutes=20)
 EPOCH = "1970-01-01T00:00:00.000Z"
 
 MENTION = re.compile(r"(?<![\w@])@(" + "|".join(KNOWN_CREW) + r")\b", re.IGNORECASE)
+# River's decision (RIV-199 Q11): a comment is for an agent only when it opens
+# with "phagey:" or an @crew mention. Agents post as River's user, unsigned, so
+# nothing else tells River's instructions apart from agents' own posts.
+AGENT_PREFIX = re.compile(
+    r"\s*(?:phagey:|@(?:" + "|".join(KNOWN_CREW) + r")\b)", re.IGNORECASE
+)
 AGENT_LABEL = re.compile(r"^agent:([\w-]+)$")
 AGENT_FOOTER = re.compile(r"^\s*Agent:\s*`?([\w-]+/crew/[\w-]+)`?\s*$", re.MULTILINE)
 BEAD_FOOTER = re.compile(r"^\s*Bead:\s*`?(mo-[\w.-]+)`?", re.MULTILINE)
@@ -131,6 +137,10 @@ def save_state(state: dict) -> None:
 
 def is_agent_post(body: str) -> bool:
     return AGENT_SIGNATURE in body
+
+
+def addresses_an_agent(body: str) -> bool:
+    return AGENT_PREFIX.match(body) is not None
 
 
 def closed_by_agent(issue: dict) -> bool:
@@ -307,8 +317,10 @@ def diff_issue(
         known = record["comments"].get(comment["id"])
         if known == key:
             continue
-        silent = is_agent_post(comment["body"]) or (
-            known is None and first_sight and comment["created_at"] <= cursor
+        silent = (
+            is_agent_post(comment["body"])
+            or not addresses_an_agent(comment["body"])
+            or (known is None and first_sight and comment["created_at"] <= cursor)
         )
         if silent:
             record["comments"][comment["id"]] = key
