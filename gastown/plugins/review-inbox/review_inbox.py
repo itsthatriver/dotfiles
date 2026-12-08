@@ -68,14 +68,11 @@ TODO_STATE = "Todo"
 DONE_STATE = "Done"
 NEEDS_RIVER_LABEL = "needs-river"
 RIVER_LINEAR_ID = "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"
-REVIEW_DISPATCHER = "monorepo/crew/gigi"
 RECONCILER = "monorepo/crew/phagey"
 PRE_REVIEWER = "monorepo/crew/phagey"
 PRE_REVIEW_PRIORITY = 2  # Linear: 1 urgent, 2 high, 3 medium, 4 low
 PRE_REVIEW_REMINDER_AFTER = timedelta(hours=3)
 PRE_REVIEW_EVENTS = {"create", "new-commits", "rerequested"}
-LARGE_PR_LINES = 500
-HIGH_RISK_LABEL = "risk:high"
 RISK_LABEL = re.compile(r"^(risk:[\w-]+|review:human-only)$")
 ESCALATE_AFTER_FAILURES = 5
 # Twice the dog's 5m timeout: a run with calls out holds this, and a check that
@@ -293,13 +290,6 @@ def next_event(record: dict | None, in_search: bool, pr: dict | None) -> str | N
     return "reviewed" if reviewed_since else None
 
 
-def is_heavy(pr: dict) -> bool:
-    return (
-        pr["additions"] + pr["deletions"] > LARGE_PR_LINES
-        or HIGH_RISK_LABEL in pr["labels"]
-    )
-
-
 def why_tagged(pr: dict) -> str:
     if pr["as_code_owner"] is True:
         return "direct request, as a CODEOWNER"
@@ -388,9 +378,6 @@ def settled_record(record: dict | None, event: str, key: str, pr: dict | None) -
         settled.update(key=key, title=pr["title"], url=pr["url"])
     if event in ("create", "resume", "rerequested"):
         settled["review_id"] = review_id(pr)
-    if event == "create":
-        settled["mail"] = "pending" if is_heavy(pr) else None
-        settled["heavy_reason"] = heavy_reason(pr)
     if event in PRE_REVIEW_EVENTS:
         request = pre_review_request(record, event, pr)
         # A create starts the list over: a dry run's entries were never really sent.
@@ -475,34 +462,6 @@ def reminder_due(request: dict) -> bool:
     return current - sent >= PRE_REVIEW_REMINDER_AFTER
 
 
-def heavy_reason(pr: dict) -> str:
-    reasons = []
-    lines = pr["additions"] + pr["deletions"]
-    if lines > LARGE_PR_LINES:
-        reasons.append(f"{lines} changed lines (over {LARGE_PR_LINES})")
-    if HIGH_RISK_LABEL in pr["labels"]:
-        reasons.append(f"the {HIGH_RISK_LABEL} label")
-    return " and ".join(reasons)
-
-
-def review_mail(record: dict) -> dict:
-    body = "\n".join(
-        [
-            f"River was asked to review {record['key']}: {record['title']}",
-            record["url"],
-            f"RIV: {record['riv']} {record.get('riv_url') or ''}".rstrip(),
-            "",
-            f"It has {record['heavy_reason']}. Please sling a read-only preliminary",
-            f"review, like RIV-8: read the PR and post findings on {record['riv']}.",
-            "No GitHub writes.",
-            "",
-            "Sent by the review-inbox plugin, which never slings and never writes to GitHub.",
-        ]
-    )
-    subject = f"review-inbox: preliminary review for {record['key']}? ({record['riv']})"
-    return {"to": REVIEW_DISPATCHER, "subject": subject, "body": body}
-
-
 def log_dry_run(lines: list[str]) -> None:
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     with DRY_RUN_LOG.open("a") as log:
@@ -521,19 +480,14 @@ def send_mail(mail: dict) -> None:
 
 
 def send_pending_mails(state: dict, reminders: bool = True) -> int:
-    """Send the mails owed for created issues: the preliminary review to gigi, each
-    pre-review request to phagey, and a reminder for one still unrecorded after 3
-    hours. A failed send is retried next run. Reminders wait until the run has
+    """Send the mails owed for created issues: each pre-review request to phagey,
+    and a reminder for one still unrecorded after 3 hours. A failed send is
+    retried next run. Reminders wait until the run has
     applied its events, so a PR that just finished isn't nagged about."""
     sent = 0
     for record in state["prs"].values():
         if not is_created(record):
             continue
-        if record.get("mail") == "pending":
-            send_mail(review_mail(record))
-            record["mail"] = "sent"
-            save_state(state)
-            sent += 1
         for request in record.get("pre_review", []):
             if request["mail"] == "pending" and not request["done"]:
                 send_mail(pre_review_mail(record, request))

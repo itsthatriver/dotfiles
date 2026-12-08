@@ -140,9 +140,8 @@ Do not escalate on failure; `review_inbox.py` owns escalation.
   after the mail, phagey gets one `pre-review overdue:` mail. It is recorded with
   `review_inbox.py pre-reviewed <RIV-N>` (state only, no Linear read). A PR that
   finishes is not reminded about. Dogs never run `pre-reviewed`.
-- **Large or risky PRs:** over 500 changed lines, or labelled `risk:high`. The
-  script mails `monorepo/crew/gigi` asking for a read-only preliminary review,
-  with the PR and RIV links.
+  Large or risky PRs no longer mail `monorepo/crew/gigi` for a preliminary review;
+  the pre-review covers every request.
 - **Request withdrawn, PR merged or closed, or River reviewed:** a comment, then
   Done.
 - **New commits after River's review, or River asked again:** a comment, then

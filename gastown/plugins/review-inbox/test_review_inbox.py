@@ -332,46 +332,33 @@ class NewRequests(ReviewInboxTest):
         self.assertEqual(len(gh_calls), 1)
 
 
-class PreliminaryReviewMail(ReviewInboxTest):
-    def mail_for(self, **kwargs):
+class NoPreliminaryReviewMail(ReviewInboxTest):
+    """phagey's pre-review covers every request, so large and risky PRs no longer
+    also cost gigi a polecat slot."""
+
+    def mails_after(self, **kwargs):
         self.deliver_for_real()
         self.github(pull(**kwargs))
         self.run_once()
-        return self.mails(to=GIGI)
+        return self.mails()
 
-    def test_over_500_changed_lines_mails_gigi_with_both_links(self):
-        mails = self.mail_for(additions=400, deletions=101)
-        self.assertEqual(len(mails), 1)
-        self.assertEqual(mails[0]["args"][2], "monorepo/crew/gigi")
-        self.assertIn(
-            "https://github.com/ArcadeAI/monorepo/pull/5766", mails[0]["stdin"]
-        )
-        self.assertIn("https://linear.app/arcadedev/issue/RIV-12", mails[0]["stdin"])
-        self.assertIn("501 changed lines", mails[0]["stdin"])
+    def test_a_large_pr_mails_only_phagey(self):
+        mails = self.mails_after(additions=400, deletions=101)
+        self.assertEqual([m["args"][2] for m in mails], [PHAGEY])
 
-    def test_exactly_500_changed_lines_sends_no_mail(self):
-        self.assertEqual(self.mail_for(additions=400, deletions=100), [])
+    def test_a_risk_high_pr_mails_only_phagey_and_names_the_label(self):
+        mails = self.mails_after(labels=("risk:high",))
+        self.assertEqual([m["args"][2] for m in mails], [PHAGEY])
+        self.assertIn("risk:high", mails[0]["stdin"])
 
-    def test_risk_high_mails_gigi_even_when_small(self):
-        mails = self.mail_for(labels=("risk:high",))
-        self.assertIn("the risk:high label", mails[0]["stdin"])
-
-    def test_the_mail_is_sent_once(self):
-        self.mail_for(labels=("risk:high",))
+    def test_a_record_that_still_holds_a_pending_gigi_mail_sends_none(self):
+        self.tracked(pull())
+        state = self.state()
+        state["prs"][KEY].update(mail="pending", heavy_reason="501 changed lines")
+        (self.home / "state.json").write_text(json.dumps(state))
+        self.github(pull(requested=False, reviews=[review("r1")]))
         self.run_once()
-        self.assertEqual(len(self.mails(to=GIGI)), 1)
-
-    def test_a_failed_mail_is_retried_without_recreating_the_issue(self):
-        (self.gt_home / "FAIL").touch()
-        self.deliver_for_real()
-        self.github(pull(labels=("risk:high",)))
-        with self.assertRaises(self.inbox.ReviewInboxError):
-            self.run_once()
-        self.assertEqual(self.record()["riv"], "RIV-12")
-        (self.gt_home / "FAIL").unlink()
-        self.run_once()
-        self.assertEqual(self.tools(), ["Linear.save_issue"])
-        self.assertEqual(len(self.mails(to=GIGI)), 2, "one failed send, one retry")
+        self.assertEqual(self.mails(to=GIGI), [])
 
 
 class PreReview(ReviewInboxTest):
@@ -674,7 +661,7 @@ class DryRun(ReviewInboxTest):
         self.github(pull(labels=("risk:high",)))
         answer = self.run_once()
         self.assertTrue(
-            answer.startswith("DONE review-inbox: 1 Linear write(s) and 2 mail(s)")
+            answer.startswith("DONE review-inbox: 1 Linear write(s) and 1 mail(s)")
         )
         self.assertEqual(self.linear, [], "the dog is given no calls to make")
         self.assertEqual(self.gt_calls(), [], "gt is never called")
@@ -683,7 +670,7 @@ class DryRun(ReviewInboxTest):
             "WOULD CALL Linear.save_issue for ArcadeAI/monorepo#5766 (create)", log
         )
         self.assertIn('"title": "Review: #5766', log)
-        self.assertIn("WOULD SEND to monorepo/crew/gigi", log)
+        self.assertNotIn("monorepo/crew/gigi", log)
         self.assertIn("WOULD SEND to monorepo/crew/phagey", log)
 
     def test_dry_run_records_progress_so_each_write_is_logged_once(self):
