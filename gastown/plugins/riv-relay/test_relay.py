@@ -309,55 +309,6 @@ class SignatureAndEdits(RelayTest):
         )
 
 
-class Checkboxes(RelayTest):
-    BEFORE = "Steps:\n- [ ] Move ML issues\n- [ ] Close PLT-1777"
-    AFTER = "Steps:\n- [X] Move ML issues\n- [ ] Close PLT-1777"
-
-    def test_ticks_wait_for_two_identical_reads_then_send_only_the_flips(self):
-        self.baseline(issue(labels=["needs-river"], description=self.BEFORE))
-        ticked = issue(
-            updated_at="2026-10-21T11:00:00.000Z",
-            labels=["needs-river"],
-            description=self.AFTER,
-        )
-        self.run_once(ticked)
-        self.assertEqual(
-            self.mails(), [], "the first read of a change only arms the debounce"
-        )
-        self.run_once(ticked)
-        mail = self.mails()[0]
-        self.assertEqual(self.subjects(), ["[RIV-9] River ticked boxes: 1 changed"])
-        self.assertIn("[x] Move ML issues", mail["stdin"])
-        self.assertNotIn("Close PLT-1777", mail["stdin"])
-        self.assertEqual(self.run_once(ticked), "NOTHING_CHANGED")
-
-    def test_a_burst_of_ticks_becomes_one_mail(self):
-        self.baseline(issue(labels=["needs-river"], description=self.BEFORE))
-        self.run_once(
-            issue(
-                updated_at="2026-10-21T11:00:00.000Z",
-                labels=["needs-river"],
-                description=self.AFTER,
-            )
-        )
-        both = self.AFTER.replace("- [ ] Close", "- [X] Close")
-        burst = issue(
-            updated_at="2026-10-21T11:01:00.000Z",
-            labels=["needs-river"],
-            description=both,
-        )
-        self.run_once(burst)
-        self.run_once(burst)
-        self.assertEqual(self.subjects(), ["[RIV-9] River ticked boxes: 2 changed"])
-
-    def test_description_changes_are_ignored_without_needs_river(self):
-        self.baseline(issue(description=self.BEFORE))
-        ticked = issue(updated_at="2026-10-21T11:00:00.000Z", description=self.AFTER)
-        self.run_once(ticked)
-        self.run_once(ticked)
-        self.assertEqual(self.mails(), [])
-
-
 class Routing(RelayTest):
     # "phagey:" makes a comment relayable but is not a mention, so it leaves
     # routing to the label, footer and default rules.
@@ -485,88 +436,63 @@ class Routing(RelayTest):
         self.assertIn("Parent comment ID: p-1", body)
 
 
-class LabelAndStateChanges(RelayTest):
-    def test_river_clearing_needs_river_without_a_comment_is_relayed(self):
-        self.baseline(issue(labels=["needs-river"]))
-        self.run_once(issue(updated_at="2026-10-21T11:00:00.000Z"))
-        self.assertEqual(self.subjects(), ["[RIV-9] River cleared needs-river"])
+class StateChangesAreSilent(RelayTest):
+    """Agents clear labels, close issues and tick boxes under River's account,
+    so none of these can be attributed to her. They update state and send no mail."""
 
-    def test_clearing_after_a_relayed_river_comment_is_not_echoed(self):
-        self.baseline(issue(labels=["needs-river"]))
-        answered = [comment("c1", "phagey: B, go", "2026-10-21T10:59:00.000Z")]
-        self.run_once(
+    BEFORE = "Steps:\n- [ ] Move ML issues\n- [ ] Close PLT-1777"
+    AFTER = "Steps:\n- [X] Move ML issues\n- [ ] Close PLT-1777"
+
+    def assert_silent(self, before, after):
+        self.baseline(before)
+        self.run_once(after)
+        self.run_once(after)
+        self.assertEqual(self.mails(), [])
+        self.assertEqual(self.run_once(after), "NOTHING_CHANGED")
+
+    def test_clearing_needs_river_sends_nothing(self):
+        self.assert_silent(
+            issue(labels=["needs-river"]),
+            issue(updated_at="2026-10-21T11:00:00.000Z"),
+        )
+
+    def test_moving_to_done_sends_nothing(self):
+        self.assert_silent(
+            issue(),
+            issue(updated_at="2026-10-21T11:00:00.000Z", state=("Done", "completed")),
+        )
+
+    def test_canceling_sends_nothing(self):
+        self.assert_silent(
+            issue(),
+            issue(
+                updated_at="2026-10-21T11:00:00.000Z", state=("Canceled", "canceled")
+            ),
+        )
+
+    def test_ticking_checkboxes_sends_nothing(self):
+        self.assert_silent(
+            issue(labels=["needs-river"], description=self.BEFORE),
             issue(
                 updated_at="2026-10-21T11:00:00.000Z",
                 labels=["needs-river"],
-                comments=answered,
-            )
+                description=self.AFTER,
+            ),
         )
-        picked_up = answered + [
-            comment("c2", f"On it.\n\n{SIGNATURE}", "2026-10-21T11:02:00.000Z")
-        ]
-        self.run_once(issue(updated_at="2026-10-21T11:03:00.000Z", comments=picked_up))
-        self.assertEqual(self.subjects(), ["[RIV-9] River commented: phagey: B, go"])
 
-    def test_moving_to_done_is_relayed_once(self):
-        self.baseline(issue())
-        done = issue(updated_at="2026-10-21T11:00:00.000Z", state=("Done", "completed"))
-        self.run_once(done)
-        self.run_once(
-            issue(updated_at="2026-10-21T11:05:00.000Z", state=("Done", "completed"))
-        )
-        self.assertEqual(self.subjects(), ["[RIV-9] River closed it: Done"])
-
-
-class ClosesByAgents(RelayTest):
-    def close_with(self, *comments, state=("Done", "completed"), **fields):
+    def test_a_comment_with_a_close_is_still_relayed(self):
         self.baseline(issue())
         self.run_once(
             issue(
                 updated_at="2026-10-21T11:00:00.000Z",
-                state=state,
-                comments=comments,
-                **fields,
+                state=("Done", "completed"),
+                comments=[
+                    comment("c1", "phagey: not needed.", "2026-10-21T10:59:00.000Z")
+                ],
             )
         )
-        return self.subjects()
-
-    def test_a_close_right_after_an_agent_signed_comment_is_skipped(self):
-        signed = comment(
-            "c-agent", f"Merged, closing.\n\n{SIGNATURE}", "2026-10-21T10:58:00.000Z"
-        )
-        self.assertEqual(self.close_with(signed), [])
-
-    def test_river_canceling_without_a_comment_is_relayed(self):
         self.assertEqual(
-            self.close_with(state=("Canceled", "canceled")),
-            ["[RIV-9] River closed it: Canceled"],
-        )
-
-    def test_river_closing_after_her_own_comment_is_relayed(self):
-        unsigned = comment("c-river", "phagey: Not needed.", "2026-10-21T10:59:00.000Z")
-        self.assertEqual(
-            self.close_with(unsigned),
-            [
-                "[RIV-9] River commented: phagey: Not needed.",
-                "[RIV-9] River closed it: Done",
-            ],
-        )
-
-    def test_a_close_long_after_an_agent_signed_comment_is_relayed(self):
-        stale = comment(
-            "c-agent", f"Picked this up.\n\n{SIGNATURE}", "2026-10-21T10:30:00.000Z"
-        )
-        self.assertEqual(self.close_with(stale), ["[RIV-9] River closed it: Done"])
-
-    def test_an_agent_comment_after_river_marked_it_done_is_not_her_close(self):
-        reaction = comment(
-            "c-agent",
-            f"Noted, closing the bead.\n\n{SIGNATURE}",
-            "2026-10-21T11:00:00.000Z",
-        )
-        self.assertEqual(
-            self.close_with(reaction, completed_at="2026-10-21T10:57:00.000Z"),
-            ["[RIV-9] River closed it: Done"],
+            self.subjects(), ["[RIV-9] River commented: phagey: not needed."]
         )
 
 

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Relay River's activity on Linear team RIV to Gas Town agents via gt mail.
+"""Relay River's Linear comments on team RIV to Gas Town agents via gt mail.
+
+A comment is for an agent only when it starts with "phagey:" or an @crew
+mention. Nothing else is relayed: agents post, close issues, clear labels and
+tick boxes as River's user, unsigned, so nothing else can be attributed to her.
 
 The riv-relay dog reads Linear through the Arcade gateway (only an LLM session
 can call it) and hands what it read to this script, which owns every decision:
@@ -56,14 +60,9 @@ TOWN = Path(os.environ.get("RIV_RELAY_TOWN", Path.home() / "gt"))
 # from the CEO, so this only recognizes older posts: newer agent posts look like
 # River's until another signal replaces it.
 AGENT_SIGNATURE = "Δ Delta"
-NEEDS_RIVER = "needs-river"
-TERMINAL_STATE_TYPES = {"completed", "canceled"}
 KNOWN_CREW = ("phagey", "gigi")
 DEFAULT_RECIPIENT = "monorepo/crew/gigi"
 CURSOR_OVERLAP = timedelta(minutes=5)
-# Two runs of the 5-minute gate: an agent's signed comment this close before a
-# move to Done or Canceled marks the move as the agent's.
-AGENT_CLOSE_WINDOW = timedelta(minutes=10)
 # A relay this long after River wrote is flagged, because outages (spend caps,
 # expired auth, failed snapshots) can hold comments back for days and a stale
 # "go" acted on as if new would redo work.
@@ -83,7 +82,6 @@ AGENT_PREFIX = re.compile(
 AGENT_LABEL = re.compile(r"^agent:([\w-]+)$")
 AGENT_FOOTER = re.compile(r"^\s*Agent:\s*`?([\w-]+/crew/[\w-]+)`?\s*$", re.MULTILINE)
 BEAD_FOOTER = re.compile(r"^\s*Bead:\s*`?(mo-[\w.-]+)`?", re.MULTILINE)
-CHECKBOX = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+(.*?)\s*$")
 
 
 class RelayError(Exception):
@@ -143,24 +141,6 @@ def addresses_an_agent(body: str) -> bool:
     return AGENT_PREFIX.match(body) is not None
 
 
-def closed_by_agent(issue: dict) -> bool:
-    """True when the issue's latest comment is an agent's, posted just before the move.
-
-    Linear's completed_at dates a move to Done; nothing dates a move to
-    Canceled, so updated_at stands in for it.
-    """
-    comments = issue.get("comments") or []
-    if not comments:
-        return False
-    latest = max(comments, key=lambda c: c["created_at"])
-    moved_at = parse_time(issue.get("completed_at") or issue["updated_at"])
-    posted_at = parse_time(latest["created_at"])
-    return (
-        is_agent_post(latest["body"])
-        and moved_at - AGENT_CLOSE_WINDOW <= posted_at <= moved_at
-    )
-
-
 def comment_key(comment: dict) -> str:
     return (
         comment.get("edited_at")
@@ -176,32 +156,13 @@ def label_names(issue: dict) -> list[str]:
     ]
 
 
-def checkboxes(description: str) -> dict[str, bool]:
-    boxes = {}
-    for line in description.splitlines():
-        match = CHECKBOX.match(line)
-        if match:
-            boxes[match.group(2)] = match.group(1) != " "
-    return boxes
-
-
-def flipped_checkboxes(before: str, after: str) -> list[str]:
-    old, new = checkboxes(before), checkboxes(after)
-    return [
-        f"[{'x' if checked else ' '}] {text}"
-        for text, checked in new.items()
-        if text in old and old[text] != checked
-    ]
-
-
-def route(issue: dict, comment_body: str | None) -> tuple[str, str]:
+def route(issue: dict, comment_body: str) -> tuple[str, str]:
     """Pick the recipient, first match wins. Returns (address, reason)."""
-    if comment_body:
-        mention = MENTION.search(comment_body)
-        name = mention.group(1).lower() if mention else None
-        address = crew_address(name) if name else None
-        if address:
-            return address, f"@{name} in the comment"
+    mention = MENTION.search(comment_body)
+    name = mention.group(1).lower() if mention else None
+    address = crew_address(name) if name else None
+    if address:
+        return address, f"@{name} in the comment"
     for label in label_names(issue):
         match = AGENT_LABEL.match(label)
         address = crew_address(match.group(1)) if match else None
@@ -239,51 +200,35 @@ def comment_url(issue: dict, comment_id: str) -> str:
 
 def build_mail(issue: dict, event: dict) -> dict:
     ident = issue["identifier"]
-    comment = event.get("comment")
-    address, reason = route(issue, comment["body"] if comment else None)
+    comment = event["comment"]
+    address, reason = route(issue, comment["body"])
     bead = BEAD_FOOTER.search(issue.get("description") or "")
-    kind = event["kind"]
+    is_edit = event["kind"] == "edit"
 
-    if kind in ("comment", "edit"):
-        verb = "commented" if kind == "comment" else "edited a comment"
-        # Only a new comment's lateness is knowable; Linear gives no edit time.
-        late = lateness(comment["created_at"]) if kind == "comment" else None
-        marker = f" ({late} late)" if late else ""
-        subject = f"[{ident}] River {verb}{marker}: {one_line(comment['body'])}"
-        lead = [f"River {verb} on {ident}: {issue['title']}"]
-        if late:
-            lead.append(
-                f"Late: River wrote this at {comment['created_at']}, {late} before this relay. "
-                "It may already be handled; check the issue before acting."
-            )
-        if kind == "edit":
-            lead.append(
-                "Linear gives no edit time, so this means the comment text differs from "
-                "the relay's last read; check the comment on Linear before acting."
-            )
-        lead += [comment_url(issue, comment["id"]), "", comment["body"]]
-    elif kind == "checkboxes":
-        subject = f"[{ident}] River ticked boxes: {len(event['flips'])} changed"
-        lead = [
-            f"River changed checkboxes in the {ident} description: {issue['title']}",
-            "",
-            *event["flips"],
-        ]
-    elif kind == "needs-river-cleared":
-        subject = f"[{ident}] River cleared {NEEDS_RIVER}"
-        lead = [
-            f"River removed {NEEDS_RIVER} from {ident} without commenting: {issue['title']}"
-        ]
-    else:
-        subject = f"[{ident}] River closed it: {issue['state']['name']}"
-        lead = [f"River moved {ident} to {issue['state']['name']}: {issue['title']}"]
+    verb = "edited a comment" if is_edit else "commented"
+    # Only a new comment's lateness is knowable; Linear gives no edit time.
+    late = None if is_edit else lateness(comment["created_at"])
+    marker = f" ({late} late)" if late else ""
+    subject = f"[{ident}] River {verb}{marker}: {one_line(comment['body'])}"
+    lead = [f"River {verb} on {ident}: {issue['title']}"]
+    if late:
+        lead.append(
+            f"Late: River wrote this at {comment['created_at']}, {late} before this relay. "
+            "It may already be handled; check the issue before acting."
+        )
+    if is_edit:
+        lead.append(
+            "Linear gives no edit time, so this means the comment text differs from "
+            "the relay's last read; check the comment on Linear before acting."
+        )
+    lead += [comment_url(issue, comment["id"]), "", comment["body"]]
 
     footer = [
         "",
         "---",
         f"Issue: {ident} ({issue['state']['name']}) {issue['url']}",
-        f"Comment ID: {comment['id'] if comment else 'none'}",
-        f"Parent comment ID: {(comment or {}).get('parent_id') or 'none'}",
+        f"Comment ID: {comment['id']}",
+        f"Parent comment ID: {comment.get('parent_id') or 'none'}",
         f"Bead: {bead.group(1) if bead else 'none'}",
         f"Routed to {address} by {reason}.",
         "Relayed by the riv-relay plugin. Answer River on Linear, not by replying to this mail.",
@@ -294,24 +239,22 @@ def build_mail(issue: dict, event: dict) -> dict:
 def diff_issue(
     issue: dict, previous: dict | None, cursor: str
 ) -> tuple[list[dict], dict]:
-    """Compare a fetched issue with its stored record.
+    """Compare a fetched issue's comments with its stored record.
 
-    Returns the events to relay, in order, and the record to store once every
-    event has been relayed. Each event carries the fields it settles, so state
-    can be committed one successful send at a time.
+    Returns the comments to relay, in order, and the record to store once every
+    one has been relayed. Each event carries the comment key it settles, so
+    state can be committed one successful send at a time.
+
+    Label, state and description changes are never relayed: agents make them
+    under River's account, so none of them can be attributed to her.
     """
     first_sight = previous is None
-    record = dict(
-        previous
-        or {"comments": {}, "river_spoke_since_flag": False, "thread_root": None}
-    )
-    record["comments"] = dict(record["comments"])
+    record = {
+        "comments": dict(previous["comments"]) if previous else {},
+        "thread_root": previous.get("thread_root") if previous else None,
+        "updated_at": issue["updated_at"],
+    }
     events = []
-
-    needs_river = NEEDS_RIVER in label_names(issue)
-    if not first_sight and needs_river and not previous["needs_river"]:
-        record["river_spoke_since_flag"] = False
-
     for comment in sorted(issue.get("comments") or [], key=lambda c: c["created_at"]):
         key = comment_key(comment)
         known = record["comments"].get(comment["id"])
@@ -326,69 +269,12 @@ def diff_issue(
             record["comments"][comment["id"]] = key
             continue
         kind = "comment" if known is None else "edit"
-        events.append(
-            {
-                "kind": kind,
-                "comment": comment,
-                "settles": {"comment": (comment["id"], key)},
-            }
-        )
-
-    if not first_sight and previous["needs_river"] and not needs_river:
-        spoke = record["river_spoke_since_flag"] or any(
-            e["kind"] in ("comment", "edit") for e in events
-        )
-        if not spoke:
-            events.append({"kind": "needs-river-cleared", "settles": {}})
-
-    description = issue.get("description") or ""
-    if (
-        first_sight
-        or digest(description) == digest(record["description_relayed"])
-        or not needs_river
-    ):
-        record["description_relayed"] = description
-        record["description_pending"] = None
-    elif record.get("description_pending") != digest(description):
-        record["description_pending"] = digest(description)
-    else:
-        flips = flipped_checkboxes(record["description_relayed"], description)
-        if flips:
-            events.append(
-                {
-                    "kind": "checkboxes",
-                    "flips": flips,
-                    "settles": {"description": description},
-                }
-            )
-        else:
-            record["description_relayed"] = description
-            record["description_pending"] = None
-
-    state_type = issue["state"]["type"]
-    if (
-        not first_sight
-        and state_type in TERMINAL_STATE_TYPES
-        and previous["state_type"] not in TERMINAL_STATE_TYPES
-        and not closed_by_agent(issue)
-    ):
-        events.append({"kind": "closed", "settles": {}})
-
-    record.update(
-        needs_river=needs_river, state_type=state_type, updated_at=issue["updated_at"]
-    )
+        events.append({"kind": kind, "comment": comment, "key": key})
     return events, record
 
 
 def settle(record: dict, event: dict) -> None:
-    settles = event["settles"]
-    if "comment" in settles:
-        comment_id, key = settles["comment"]
-        record["comments"][comment_id] = key
-        record["river_spoke_since_flag"] = True
-    if "description" in settles:
-        record["description_relayed"] = settles["description"]
-        record["description_pending"] = None
+    record["comments"][event["comment"]["id"]] = event["key"]
 
 
 def run_gt(args: list[str], stdin: str | None = None) -> str:
@@ -454,27 +340,18 @@ def max_fetch() -> int:
 
 
 def needs_fetch(issues: dict, ident: str, updated_at: str) -> bool:
-    # A pending description change is confirmed by reading the issue once more.
     known = issues.get(ident)
-    return (
-        known is None
-        or known["updated_at"] != updated_at
-        or bool(known.get("description_pending"))
-    )
+    return known is None or known["updated_at"] != updated_at
 
 
 def in_progress(record: dict, previous: dict | None) -> dict:
     """The record to store while an issue's events are still being relayed.
 
-    It keeps the previous updated_at, label and state, so a failed send leaves
-    the issue looking unread and the unsent events are found again next run.
+    It keeps the previous updated_at, so a failed send leaves the issue looking
+    unread and the unsent comments are found again next run.
     """
     progress = dict(record, comments=dict(record["comments"]))
-    if previous is None:
-        progress["updated_at"] = None
-    else:
-        for field in ("updated_at", "needs_river", "state_type"):
-            progress[field] = previous[field]
+    progress["updated_at"] = previous["updated_at"] if previous else None
     return progress
 
 
