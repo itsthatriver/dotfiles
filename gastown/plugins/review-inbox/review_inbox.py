@@ -18,6 +18,14 @@ dog makes the Linear calls this script prints and saves their results.
                                     in a row.
     review_inbox.py adopt <pr> <RIV-N>  Records the issue a dead run created.
     review_inbox.py retry <pr>      Releases a held create so the next run files it.
+    review_inbox.py pre-reviewed <RIV-N|pr>
+                                    Records that phagey's pre-review is on the issue, so
+                                    the 3-hour reminder is not sent.
+
+Every new request, new push after River's review, and re-request mails
+PRE_REVIEWER to pre-review it (see gastown/briefs/pre-review.md). One still not
+recorded as pre-reviewed 3 hours after that mail is mailed to PRE_REVIEWER once
+more.
 
 A plan still on disk at check time means a run printed its calls and died
 before apply or fail, so its creates may already exist in Linear. Those PRs
@@ -62,6 +70,10 @@ NEEDS_RIVER_LABEL = "needs-river"
 RIVER_LINEAR_ID = "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"
 REVIEW_DISPATCHER = "monorepo/crew/gigi"
 RECONCILER = "monorepo/crew/phagey"
+PRE_REVIEWER = "monorepo/crew/phagey"
+PRE_REVIEW_PRIORITY = 2  # Linear: 1 urgent, 2 high, 3 medium, 4 low
+PRE_REVIEW_REMINDER_AFTER = timedelta(hours=3)
+PRE_REVIEW_EVENTS = {"create", "new-commits", "rerequested"}
 LARGE_PR_LINES = 500
 HIGH_RISK_LABEL = "risk:high"
 RISK_LABEL = re.compile(r"^(risk:[\w-]+|review:human-only)$")
@@ -339,6 +351,7 @@ def calls_for(event: str, record: dict | None, pr: dict | None) -> list[dict]:
             "state": TODO_STATE,
             "labels": [NEEDS_RIVER_LABEL],
             "assignee": RIVER_LINEAR_ID,
+            "priority": PRE_REVIEW_PRIORITY,
         }
         return [{"step": "create", "tool_name": "Linear.save_issue", "inputs": inputs}]
     if event == "resume":
@@ -378,10 +391,88 @@ def settled_record(record: dict | None, event: str, key: str, pr: dict | None) -
     if event == "create":
         settled["mail"] = "pending" if is_heavy(pr) else None
         settled["heavy_reason"] = heavy_reason(pr)
+    if event in PRE_REVIEW_EVENTS:
+        request = pre_review_request(record, event, pr)
+        # A create starts the list over: a dry run's entries were never really sent.
+        earlier = [] if event == "create" else settled.get("pre_review", [])
+        settled["pre_review"] = [*earlier, request]
+    if event in DONE_EVENTS:
+        settled["pre_review"] = [
+            {**request, "done": True} for request in settled.get("pre_review", [])
+        ]
     if event == "reviewed":
         settled["review_id"] = review_id(pr)
         settled["review_commit"] = pr["review"]["commit"]
     return settled
+
+
+def pre_review_request(record: dict | None, event: str, pr: dict) -> dict:
+    """A pre-review phagey is asked for. since is River's last reviewed commit, so
+    a push or re-request after her review gets a delta review."""
+    return {
+        "head": pr["head"],
+        "since": None if event == "create" else (record or {}).get("review_commit"),
+        "author": pr["author"],
+        "labels": [label for label in pr["labels"] if RISK_LABEL.match(label)],
+        "mail": "pending",
+        "sent_at": None,
+        "done": False,
+        "reminded": False,
+    }
+
+
+def pre_review_mail(record: dict, request: dict) -> dict:
+    labels = ", ".join(request["labels"]) or "no risk or review label"
+    lines = [
+        f"River was asked to review {record['key']}: {record['title']}",
+        record["url"],
+        f"Author: @{request['author']}",
+        f"Labels: {labels}",
+        "",
+        "Pre-review it per gastown/briefs/pre-review.md and put the result on the issue:",
+        f"PR={record['key'].split('#')[1]}",
+        f"RIV={record['riv']}",
+        f"HEAD={request['head']}",
+    ]
+    if request["since"]:
+        lines.append(
+            f"SINCE={request['since']}  (River's last review; do a delta review)"
+        )
+    lines += [
+        "",
+        "When it is on the issue, record it so no reminder is sent:",
+        f"  python3 ~/gt/plugins/review-inbox/review_inbox.py pre-reviewed {record['riv']}",
+    ]
+    return {
+        "to": PRE_REVIEWER,
+        "subject": f"pre-review: {record['key']} {record['riv']} head {request['head'][:7]}",
+        "body": "\n".join(lines),
+    }
+
+
+def pre_review_reminder(record: dict, request: dict) -> dict:
+    return {
+        "to": PRE_REVIEWER,
+        "subject": f"pre-review overdue: {record['key']} {record['riv']} head {request['head'][:7]}",
+        "body": "\n".join(
+            [
+                f"No pre-review is recorded for {record['key']} ({record['riv']}) 3 hours",
+                f"after it was requested at head {request['head']}. River's issue is waiting:",
+                record["url"],
+                "",
+                "When the pre-review is on the issue:",
+                f"  python3 ~/gt/plugins/review-inbox/review_inbox.py pre-reviewed {record['riv']}",
+            ]
+        ),
+    }
+
+
+def reminder_due(request: dict) -> bool:
+    if request["mail"] != "sent" or request["done"] or request["reminded"]:
+        return False
+    sent = datetime.strptime(request["sent_at"], "%Y-%m-%dT%H:%M:%SZ")
+    current = datetime.strptime(now(), "%Y-%m-%dT%H:%M:%SZ")
+    return current - sent >= PRE_REVIEW_REMINDER_AFTER
 
 
 def heavy_reason(pr: dict) -> str:
@@ -429,13 +520,29 @@ def send_mail(mail: dict) -> None:
     )
 
 
-def send_pending_mails(state: dict) -> int:
-    """Send review mails owed for created issues. A failed send is retried next run."""
+def send_pending_mails(state: dict, reminders: bool = True) -> int:
+    """Send the mails owed for created issues: the preliminary review to gigi, each
+    pre-review request to phagey, and a reminder for one still unrecorded after 3
+    hours. A failed send is retried next run. Reminders wait until the run has
+    applied its events, so a PR that just finished isn't nagged about."""
     sent = 0
     for record in state["prs"].values():
-        if record.get("mail") == "pending" and is_created(record):
+        if not is_created(record):
+            continue
+        if record.get("mail") == "pending":
             send_mail(review_mail(record))
             record["mail"] = "sent"
+            save_state(state)
+            sent += 1
+        for request in record.get("pre_review", []):
+            if request["mail"] == "pending" and not request["done"]:
+                send_mail(pre_review_mail(record, request))
+                request.update(mail="sent", sent_at=now())
+            elif reminders and reminder_due(request):
+                send_mail(pre_review_reminder(record, request))
+                request["reminded"] = True
+            else:
+                continue
             save_state(state)
             sent += 1
     return sent
@@ -571,6 +678,24 @@ def command_retry(key: str) -> str:
     return f"review-inbox: {key} released; the next run files it"
 
 
+def command_pre_reviewed(target: str) -> str:
+    state = load_state()
+    matches = [
+        record
+        for key, record in state["prs"].items()
+        if target in (key, record.get("riv")) and record.get("pre_review")
+    ]
+    if not matches:
+        raise ReviewInboxError(f"no tracked PR or issue with a pre-review: {target}")
+    for record in matches:
+        record["pre_review"] = [
+            {**request, "done": True} for request in record["pre_review"]
+        ]
+    save_state(state)
+    recorded = ", ".join(f"{r['key']} ({r.get('riv')})" for r in matches)
+    return f"review-inbox: pre-review recorded for {recorded}"
+
+
 def run_in_progress() -> bool:
     if not RUN_LEASE.exists():
         return False
@@ -592,7 +717,7 @@ def command_check() -> str:
     # Results left by a failed run must never stand in for this run's calls.
     for leftover in PENDING_DIR.glob("*.json"):
         leftover.unlink()
-    mails = 0 if is_dry_run() else send_pending_mails(state)
+    mails = 0 if is_dry_run() else send_pending_mails(state, reminders=False)
     if not is_dry_run():
         send_reconcile_mails(state)
     events = planned_events(state)
@@ -626,6 +751,7 @@ def command_check() -> str:
     save_state(state)
     calling = [item for item in events if item["calls"]]
     if not calling:
+        mails += send_pending_mails(state)
         return finish(
             state,
             f"DONE review-inbox: no Linear writes; {mails} mail(s) sent, {len(silent)} PR(s) updated",
@@ -773,6 +899,8 @@ def main(argv: list[str]) -> int:
                 print(command_fail(reason or "unspecified"))
             elif command == "adopt" and len(argv) == 4:
                 print(command_adopt(argv[2], argv[3]))
+            elif command == "pre-reviewed" and len(argv) == 3:
+                print(command_pre_reviewed(argv[2]))
             elif command == "retry" and len(argv) == 3:
                 print(command_retry(argv[2]))
             else:

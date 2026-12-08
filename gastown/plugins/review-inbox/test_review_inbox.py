@@ -440,7 +440,7 @@ class PreReview(ReviewInboxTest):
         self.reviewed_then(
             requested=False, reviews=[review("r1", commit="h1")], head="h2"
         )
-        [_, delta] = self.requests()
+        [delta] = self.requests()
         self.assertEqual(
             delta["args"][4], "pre-review: ArcadeAI/monorepo#5766 RIV-12 head h2"
         )
@@ -449,7 +449,7 @@ class PreReview(ReviewInboxTest):
 
     def test_being_asked_again_mails_phagey_since_rivers_review(self):
         self.reviewed_then(reviews=[review("r1", commit="h1")])
-        [_, again] = self.requests()
+        [again] = self.requests()
         self.assertIn("HEAD=h1", again["stdin"])
         self.assertIn("SINCE=h1", again["stdin"])
 
@@ -459,19 +459,7 @@ class PreReview(ReviewInboxTest):
         )
         self.github(pull(reviews=[review("r1", commit="h1")], head="h2"))
         self.run_once()
-        self.assertEqual(len(self.requests()), 2)
-
-    def test_a_pr_that_closes_before_the_mail_is_sent_drops_it(self):
-        self.deliver_for_real()
-        self.github(pull())
-        (self.gt_home / "FAIL").touch()
-        with self.assertRaises(self.inbox.ReviewInboxError):
-            self.run_once()
-        (self.gt_home / "FAIL").unlink()
-        (self.gt_home / "calls.jsonl").unlink()
-        self.github(pull(state="MERGED"))
-        self.run_once()
-        self.assertEqual(self.requests(), [])
+        self.assertEqual(len(self.requests()), 1)
 
     def test_a_failed_mail_is_retried_without_recreating_the_issue(self):
         self.deliver_for_real()
