@@ -110,8 +110,10 @@ python3 ~/gt/plugins/phagey-sweep/sweep.py plan
 - `NOTHING_TO_FETCH`: go to Step 4.
 - `FETCH PLT-12 TOO-5 ...` followed by one `COMMENTS <identifier> <inputs>`
   line each: go to Step 3 with exactly those lines.
-  The list holds at most 15 issues (`PHAGEY_SWEEP_MAX_FETCH`); the script
-  notes any it left out. Never read more than you were given.
+  The list holds at most 15 issues (`PHAGEY_SWEEP_MAX_FETCH`): issues carried
+  over from earlier runs first, then this run's new ones. The script carries any
+  it left out to the next run (see "Unread issues" below). Never read more than
+  you were given.
 
 ## Step 3: Read each issue's comments
 
@@ -200,6 +202,19 @@ RIV-199 Q11 decision, a comment counts only when it starts with `phagey:` or an
 @-mention of a known crew agent (`@phagey`, `@gigi`); leading whitespace and
 case don't matter. Her plain comments don't wake phagey. Comments signed
 `Δ Delta` are older agent posts and are skipped too.
+
+**Unread issues are carried over, not dropped.** The cursor moves on every run
+(unlike `riv-relay`, which holds its cursor while a backlog drains), so what a
+run can't read is kept on a list in `state.json` instead. An issue left out by
+the 15-issue cap, or whose comments still had pages left that could hold
+comments after the cursor (`list_comments` is newest first), is carried with the
+cursor it was skipped under. The next run reads carried issues first, the
+longest-waiting first, and counts only comments created after that old cursor.
+An issue still unread after 3 runs in a row is mailed once, named, and dropped;
+anything less is silent. A run reads about 15 issues in 6 to 7 minutes, so a
+backlog of 48 issues drains in about three runs. A feed whose issue list had
+pages left (more than 4 pages of 50 updated issues) can't be carried over, since
+the script doesn't know which issues it missed; that is still mailed every run.
 
 A health problem is mailed when it first appears and again after 6 hours if it
 persists, so a stuck problem doesn't mail every 30 minutes. A comment or mention

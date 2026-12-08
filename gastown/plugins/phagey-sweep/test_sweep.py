@@ -686,26 +686,6 @@ class Robustness(SweepTest):
         self.sweep.command_run()
         self.assertEqual(self.subject(), "phagey-sweep: 1 items")
 
-    def test_issues_past_the_fetch_cap_are_flagged_not_hidden(self):
-        os.environ["PHAGEY_SWEEP_MAX_FETCH"] = "1"
-        self.deliver_for_real()
-        self.sweep.command_begin()
-        self.list_every_feed(listed("PLT-7"), listed("PLT-8"))
-        self.assertEqual(first_line(self.sweep.command_plan()), "FETCH PLT-7")
-        self.read_comments("PLT-7")
-        self.sweep.command_run()
-        self.assertIn("not read", self.digest())
-        self.assertIn("PLT-8", self.digest())
-
-    def test_comments_with_pages_left_unread_are_flagged_not_hidden(self):
-        self.deliver_for_real()
-        self.sweep.command_begin()
-        self.list_every_feed(listed("PLT-7"))
-        self.sweep.command_plan()
-        self.read_comments("PLT-7", comment("c1"), has_next_page=True)
-        self.sweep.command_run()
-        self.assertIn("PLT-7 had more comments that were not read", self.digest())
-
     def test_a_truncation_is_flagged_on_every_run_it_happens(self):
         self.deliver_for_real()
         for clock in ("2026-11-23T10:30:00.000Z", "2026-11-23T11:30:00.000Z"):
@@ -837,6 +817,108 @@ class Robustness(SweepTest):
             sys.stdin = sys.__stdin__
         self.assertEqual(code, 1)
         self.assertEqual(self.state()["consecutive_failures"], 1)
+
+
+class CarryOver(SweepTest):
+    """An issue the run couldn't read stays on a list the next run reads first,
+    and keeps the cursor it was skipped under, so the cursor moving on loses
+    nothing. Only what is still unread after a few runs is mailed."""
+
+    def setUp(self):
+        super().setUp()
+        self.deliver_for_real()
+
+    def run_at(self, clock, *plt_issues, read=None, truncated=()):
+        """One dog run listing plt_issues. read maps an issue to the comments
+        returned for it; an issue in truncated comes back with pages left."""
+        self.set_clock(clock)
+        self.sweep.command_begin()
+        self.list_every_feed(*plt_issues)
+        planned = first_line(self.sweep.command_plan()).split()[1:]
+        for ident in planned:
+            self.read_comments(
+                ident,
+                *(read or {}).get(ident, ()),
+                has_next_page=ident in truncated,
+            )
+        self.sweep.command_run()
+        return planned
+
+    def test_a_capped_issue_is_read_first_next_run_with_its_old_cursor(self):
+        os.environ["PHAGEY_SWEEP_MAX_FETCH"] = "1"
+        first = self.run_at(
+            "2026-11-23T10:30:00.000Z", listed("PLT-7"), listed("PLT-8")
+        )
+        self.assertEqual(first, ["PLT-7"])
+        self.assertEqual(self.mails(), [])
+        self.assertEqual(
+            self.state()["unread"]["PLT-8"]["after"], "2026-11-22T10:30:00.000Z"
+        )
+        # River replied on PLT-8 after the first cursor but before the new one.
+        reply = comment("c8", issue="PLT-8", created_at="2026-11-23T10:10:00.000Z")
+        second = self.run_at("2026-11-23T11:30:00.000Z", read={"PLT-8": [reply]})
+        self.assertEqual(second, ["PLT-8"])
+        self.assertIn("PLT-8", self.digest())
+        self.assertEqual(self.state()["unread"], {})
+
+    def test_the_cursor_still_advances_past_a_capped_run(self):
+        os.environ["PHAGEY_SWEEP_MAX_FETCH"] = "1"
+        self.run_at("2026-11-23T10:30:00.000Z", listed("PLT-7"), listed("PLT-8"))
+        self.assertEqual(self.state()["cursor"], "2026-11-23T10:25:00.000Z")
+
+    def test_an_issue_still_unread_after_three_runs_is_mailed_once_and_dropped(self):
+        os.environ["PHAGEY_SWEEP_MAX_FETCH"] = "1"
+        issues = [listed(f"PLT-{n}") for n in (1, 2, 3, 4)]
+        self.run_at("2026-11-23T10:30:00.000Z", *issues)
+        self.run_at("2026-11-23T11:30:00.000Z")
+        self.assertEqual(self.mails(), [])
+        self.run_at("2026-11-23T12:30:00.000Z")
+        self.assertEqual(len(self.mails()), 1)
+        self.assertIn("PLT-4", self.digest())
+        self.assertIn("not read", self.digest())
+        self.assertEqual(self.state()["unread"], {})
+        self.run_at("2026-11-23T13:30:00.000Z")
+        self.assertEqual(len(self.mails()), 1)
+
+    def test_comments_with_newer_pages_unread_are_carried_then_flagged(self):
+        # list_comments is newest first, so a truncated page whose oldest
+        # comment is still after the cursor may hide newer-than-cursor comments.
+        read = {"PLT-7": [comment("c1", body="just a note")]}
+        self.run_at(
+            "2026-11-23T10:30:00.000Z", listed("PLT-7"), read=read, truncated={"PLT-7"}
+        )
+        self.run_at("2026-11-23T11:30:00.000Z", read=read, truncated={"PLT-7"})
+        self.assertEqual(self.mails(), [])
+        self.assertIn("PLT-7", self.state()["unread"])
+        self.run_at("2026-11-23T12:30:00.000Z", read=read, truncated={"PLT-7"})
+        self.assertIn("PLT-7 had more comments that were not read", self.digest())
+        self.assertEqual(self.state()["unread"], {})
+
+    def test_pages_left_that_are_all_older_than_the_cursor_are_not_unread(self):
+        old = comment("c1", created_at="2026-11-20T10:00:00.000Z")
+        self.run_at(
+            "2026-11-23T10:30:00.000Z",
+            listed("PLT-7"),
+            read={"PLT-7": [old]},
+            truncated={"PLT-7"},
+        )
+        self.assertEqual(self.mails(), [])
+        self.assertEqual(self.state()["unread"], {})
+
+    def test_a_state_file_from_before_carry_over_still_loads(self):
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / "state.json").write_text(
+            json.dumps(
+                {
+                    "cursor": "2026-11-23T09:00:00.000Z",
+                    "consecutive_failures": 0,
+                    "seen": {},
+                    "health_reported": {},
+                }
+            )
+        )
+        self.run_at("2026-11-23T10:30:00.000Z", listed("PLT-7"))
+        self.assertEqual(self.state()["unread"], {})
 
 
 class FreshReads(SweepTest):
