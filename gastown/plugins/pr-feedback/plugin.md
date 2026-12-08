@@ -89,7 +89,8 @@ Do not escalate on failure; `pr_feedback.py` owns escalation.
   run reports everything already outstanding, so it may escalate old items at once.
 - **Failures:** a repo or PR that can't be read, or a mail that fails, makes the
   run exit 1 and is retried next run; the other PRs are still processed. The 5th
-  failed run in a row makes one `gt escalate`, fingerprint `pr-feedback`.
+  failed run in a row makes one `gt escalate`, fingerprint `pr-feedback`, retried
+  each run until it succeeds. In a dry run it only logs "WOULD ESCALATE".
 - **Limits:** it reads the first 100 review threads, the last 50 reviews and 50
   issue comments of a PR, and the last 10 comments of a thread, and up to 200 open
   PRs per repo. A busier PR is judged on what it shows.

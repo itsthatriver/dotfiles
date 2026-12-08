@@ -107,7 +107,7 @@ def is_dry_run() -> bool:
 def load_state() -> dict:
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text())
-    return {"consecutive_failures": 0, "prs": {}}
+    return {"consecutive_failures": 0, "failure_escalated": False, "prs": {}}
 
 
 def save_state(state: dict) -> None:
@@ -325,12 +325,12 @@ def send_mail(mail: dict, moment: datetime) -> None:
     )
 
 
-def log_dry_run(mails: list[dict], moment: datetime) -> None:
+def would_send(mail: dict) -> str:
+    return f"WOULD SEND to {mail['to']}\nSubject: {mail['subject']}\n{mail['body']}"
+
+
+def log_dry_run(sections: list[str], moment: datetime) -> None:
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    sections = [
-        f"WOULD SEND to {mail['to']}\nSubject: {mail['subject']}\n{mail['body']}"
-        for mail in mails
-    ]
     DRY_RUN_LOG.write_text(
         f"=== {format_time(moment)} dry run (create DELIVER to send)\n\n"
         + ("\n\n".join(sections) if sections else "(nothing to send)")
@@ -338,12 +338,15 @@ def log_dry_run(mails: list[dict], moment: datetime) -> None:
     )
 
 
+ESCALATION_TITLE = f"pr-feedback failed {ESCALATE_AFTER_FAILURES} runs in a row"
+
+
 def escalate(reason: str) -> None:
     run(
         GT,
         [
             "escalate",
-            f"pr-feedback failed {ESCALATE_AFTER_FAILURES} runs in a row",
+            ESCALATION_TITLE,
             "--severity",
             "medium",
             "--source",
@@ -449,18 +452,29 @@ def command_run() -> str:
             except PrFeedbackError as error:
                 problems.append(f"mail to {ESCALATE_TO}: {error}")
 
+    failures = state.get("consecutive_failures", 0) + 1 if problems else 0
+    state["consecutive_failures"] = failures
+    sections = [would_send(mail) for mail in mails]
+    if not problems:
+        state["failure_escalated"] = False
+    elif failures >= ESCALATE_AFTER_FAILURES and not state.get("failure_escalated"):
+        reason = "; ".join(problems)
+        if is_dry_run():
+            sections.append(f"WOULD ESCALATE {ESCALATION_TITLE}\n{reason}")
+        else:
+            # Retried every run until it lands, so a gt outage can't swallow it.
+            try:
+                escalate(reason)
+                state["failure_escalated"] = True
+            except PrFeedbackError as error:
+                problems.append(f"gt escalate: {error}")
     if is_dry_run():
-        log_dry_run(mails, moment)
+        log_dry_run(sections, moment)
     state["prs"] = kept
-    state["consecutive_failures"] = (
-        state.get("consecutive_failures", 0) + 1 if problems else 0
-    )
     save_state(state)
     if problems:
-        if state["consecutive_failures"] == ESCALATE_AFTER_FAILURES:
-            escalate("; ".join(problems))
         raise PrFeedbackError(
-            f"{len(problems)} problem(s), failure {state['consecutive_failures']} in a row: "
+            f"{len(problems)} problem(s), failure {failures} in a row: "
             + "; ".join(problems)
         )
     return summary(new_by_owner, overdue)

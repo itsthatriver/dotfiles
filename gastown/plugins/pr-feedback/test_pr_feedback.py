@@ -537,6 +537,27 @@ class Failures(PrFeedbackTest):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(len(self.escalations()), 1 if run_number >= 5 else 0)
 
+    def test_failure_escalation_is_retried_until_it_succeeds(self):
+        (self.gh_home / "FAIL").touch()
+        for run_number in range(4):
+            self.run_plugin(now=NOW + timedelta(minutes=30 * run_number))
+        (self.gt_home / "FAIL").touch()
+        self.run_plugin(now=NOW + timedelta(hours=2))
+        (self.gt_home / "FAIL").unlink()
+        (self.gt_home / "calls.jsonl").unlink()
+        self.run_plugin(now=NOW + timedelta(hours=2, minutes=30))
+        self.assertEqual(len(self.escalations()), 1)
+        self.run_plugin(now=NOW + timedelta(hours=3))
+        self.assertEqual(len(self.escalations()), 1)
+
+    def test_a_dry_run_never_escalates_for_real(self):
+        (self.home / "DELIVER").unlink()
+        (self.gh_home / "FAIL").touch()
+        for run_number in range(6):
+            self.run_plugin(now=NOW + timedelta(minutes=30 * run_number))
+        self.assertEqual(self.escalations(), [])
+        self.assertIn("WOULD ESCALATE", (self.home / "dry-run.log").read_text())
+
     def test_a_good_run_resets_the_failure_count(self):
         (self.gh_home / "FAIL").touch()
         for run_number in range(4):
