@@ -718,6 +718,66 @@ class GatewayResults(ReviewInboxTest):
         with self.assertRaises(self.inbox.ReviewInboxError):
             self.run_once()
         self.assertNotIn("riv", self.state()["prs"].get(KEY, {}))
+        self.assertNotIn("unconfirmed_create", self.state()["prs"].get(KEY, {}))
+
+    def create_returns_an_id_that_is_not_a_riv_identifier(self):
+        self.answer_with(
+            lambda call, result: (
+                {**result, "id": "5c0a9e4e-1111-4222-8333-444455556666"}
+                if call["tool_name"] == "Linear.save_issue"
+                and "title" in call["inputs"]
+                else result
+            )
+        )
+        self.deliver_for_real()
+        self.github(pull())
+
+    def reconcile_mails(self):
+        return [m for m in self.mails() if m["args"][2] == "monorepo/crew/phagey"]
+
+    def test_a_create_that_returns_some_other_id_is_held_not_repeated(self):
+        self.create_returns_an_id_that_is_not_a_riv_identifier()
+        with self.assertRaises(self.inbox.ReviewInboxError):
+            self.run_once()
+        self.linear.clear()
+        self.run_once()
+        self.run_once()
+        self.assertEqual(self.tools(), [])
+        record = self.record()
+        self.assertTrue(record["unconfirmed_create"])
+        self.assertEqual(
+            record["unconfirmed_id"], "5c0a9e4e-1111-4222-8333-444455556666"
+        )
+        self.assertNotIn("riv", record)
+
+    def test_the_held_create_mails_phagey_once_with_the_id_that_came_back(self):
+        self.create_returns_an_id_that_is_not_a_riv_identifier()
+        with self.assertRaises(self.inbox.ReviewInboxError):
+            self.run_once()
+        self.run_once()
+        self.run_once()
+        mails = self.reconcile_mails()
+        self.assertEqual(len(mails), 1)
+        self.assertIn("5c0a9e4e-1111-4222-8333-444455556666", json.dumps(mails[0]))
+
+    def test_the_held_create_counts_one_failure(self):
+        self.create_returns_an_id_that_is_not_a_riv_identifier()
+        self.inbox.command_check()
+        plan = json.loads((self.home / "pending" / "plan.json").read_text())
+        call = plan[0]["calls"][0]
+        (self.home / "pending" / f"{call['id']}.json").write_text(
+            json.dumps(self.linear_result(call))
+        )
+        self.assertEqual(self.inbox.main(["review_inbox.py", "apply"]), 1)
+        self.assertEqual(self.state()["consecutive_failures"], 1)
+
+    def test_adopting_the_held_create_clears_the_returned_id(self):
+        self.create_returns_an_id_that_is_not_a_riv_identifier()
+        with self.assertRaises(self.inbox.ReviewInboxError):
+            self.run_once()
+        self.inbox.command_adopt(KEY, "RIV-40")
+        self.assertEqual(self.record()["riv"], "RIV-40")
+        self.assertNotIn("unconfirmed_id", self.record())
 
     def test_a_comment_result_without_an_id_is_not_a_success(self):
         self.tracked(pull())

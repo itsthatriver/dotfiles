@@ -145,3 +145,7 @@ Do not escalate on failure; `review_inbox.py` owns escalation.
   filing them again, and mails `monorepo/crew/phagey` once to run
   `review_inbox.py adopt <pr> RIV-N` (the issue exists) or
   `review_inbox.py retry <pr>` (it doesn't). Dogs never run these.
+- **Unrecognized create result:** if `save_issue` creates an issue but returns an
+  id that isn't `RIV-<n>`, the PR is held the same way, the failure counts once,
+  and the mail to phagey names the id that came back. It is never filed again
+  until a human runs `adopt` or `retry`.
