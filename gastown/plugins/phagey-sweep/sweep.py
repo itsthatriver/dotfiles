@@ -7,9 +7,14 @@ decision: which comments count, what GitHub and the machine say, what has
 already been reported, and who gets mailed.
 
     sweep.py begin             Takes the run lease. Prints BUSY, or
-                               CURSOR <iso> to use as created_after.
-    sweep.py ingest <feed>     stdin: one raw Linear.ListRecentComments result.
-                               feed is "plt" or "handle". Once per page.
+                               CURSOR <iso> to use as list_issues' updatedAt.
+    sweep.py ingest <feed>     stdin: one raw Linear.list_issues result. feed is
+                               "plt" (team PLT), "assigned" or "created" (issues
+                               assigned to or created by River). Once per page.
+    sweep.py plan              Prints FETCH <identifier>... (the issues whose
+                               comments to read) or NOTHING_TO_FETCH.
+    sweep.py comments <ident>  stdin: one raw Linear.list_comments result for
+                               an issue plan named. Once per page.
     sweep.py run               Filters, checks GitHub and health, then mails
                                phagey one digest (or logs it in a dry run).
     sweep.py fail <reason>     Records a failed run; mails phagey on the 3rd in a row.
@@ -42,6 +47,8 @@ LOCK_FILE = RUNTIME_DIR / "sweep.lock"
 # them. Without it a second dog's begin would wipe the first dog's pages.
 RUN_LEASE = RUNTIME_DIR / "run.lease"
 RUN_LEASE_TTL = timedelta(minutes=20)
+PLAN_FILE = PENDING_DIR / "plan.json"
+COMMENTS_DIR = PENDING_DIR / "comments"
 
 TOWN = Path(os.environ.get("PHAGEY_SWEEP_TOWN", Path.home() / "gt"))
 GT = os.environ.get("PHAGEY_SWEEP_GT", "gt")
@@ -55,9 +62,17 @@ DELEGATES_TIMEOUT_SECONDS = 150
 DISK_PATH = os.environ.get("PHAGEY_SWEEP_DISK_PATH", "/System/Volumes/Data")
 
 PHAGEY = "monorepo/crew/phagey"
-FEEDS = ("plt", "handle")
-# Handle used in River's requests to phagey; the gh script and the dog's
-# body_contains filter match it the same way.
+# Linear has no cross-team "recent comments" read, so the sweep lists issues
+# updated since the cursor and reads their comments: team PLT, plus issues
+# assigned to or created by River on any other team (the handle feeds).
+FEEDS = ("plt", "assigned", "created")
+# River's Linear user id. Agents post under her account too; the prefix rule
+# below is what separates her instructions from their posts.
+RIVER_LINEAR_ID = "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"
+# A dog reads each issue's comments with one call per page, so a run reads at
+# most this many issues; the digest says when more were left unread.
+DEFAULT_MAX_FETCH = 15
+# Handle used in River's requests to phagey; the gh script matches it the same way.
 HANDLE = "phagey:"
 KNOWN_CREW = ("phagey", "gigi")
 # River's decision (RIV-199 Q11): a comment is for an agent only when it opens
@@ -74,6 +89,8 @@ AGENT_PREFIX = re.compile(
 AGENT_SIGNATURE = "Δ Delta"
 # riv-relay already relays River's comments on these teams.
 RELAYED_TEAMS = ("RIV",)
+# The plt feed reads this team, so the handle feeds skip it.
+PLT_TEAM = "PLT"
 
 # A fresh state looks back a day, so the first dry run has something to show.
 INITIAL_LOOKBACK = timedelta(days=1)
@@ -144,23 +161,12 @@ def excerpt(text: str) -> str:
 # ---- Linear ----------------------------------------------------------------
 
 
-def river_email() -> str:
-    configured = os.environ.get("PHAGEY_SWEEP_RIVER_EMAIL")
-    if configured:
-        return configured.lower()
-    dotfiles = os.environ.get("PHAGEY_SWEEP_DOTFILES", Path.home() / "dotfiles")
-    result = subprocess.run(
-        ["git", "-C", str(dotfiles), "config", "user.email"],
-        capture_output=True,
-        text=True,
-    )
-    email = result.stdout.strip()
-    if result.returncode != 0 or not email:
-        raise SweepError(
-            f"cannot tell which Linear user is River: git -C {dotfiles} config "
-            f"user.email gave nothing and PHAGEY_SWEEP_RIVER_EMAIL is unset"
-        )
-    return email.lower()
+def river_id() -> str:
+    return os.environ.get("PHAGEY_SWEEP_RIVER_ID", RIVER_LINEAR_ID)
+
+
+def max_fetch() -> int:
+    return max(1, int(os.environ.get("PHAGEY_SWEEP_MAX_FETCH", DEFAULT_MAX_FETCH)))
 
 
 def is_agent_post(body: str) -> bool:
@@ -171,72 +177,146 @@ def addresses_an_agent(body: str) -> bool:
     return AGENT_PREFIX.match(body) is not None
 
 
-def is_relayed_team(issue_identifier: str | None) -> bool:
-    return bool(issue_identifier) and issue_identifier.split("-")[0] in RELAYED_TEAMS
+def team_of(identifier: str) -> str:
+    return identifier.split("-")[0]
 
 
-def comment_item(comment: dict, source: str) -> dict:
-    issue = comment.get("issue_identifier")
+def parse_result(raw: str, what: str) -> dict:
+    """A raw tool result, unwrapped from the gateway's {"result": "<json>"}
+    envelope when the dog kept it."""
+    try:
+        result = json.loads(raw)
+        if isinstance(result, dict) and isinstance(result.get("result"), str):
+            result = json.loads(result["result"])
+    except json.JSONDecodeError:
+        raise SweepError(f"{what} did not return JSON: {raw.strip()[:200]!r}") from None
+    if not isinstance(result, dict):
+        raise SweepError(f"{what} did not return a JSON object: {raw.strip()[:200]!r}")
+    return result
+
+
+def comment_item(comment: dict, issue: dict) -> dict:
+    url = issue.get("url")
     return {
         "key": f"linear:{comment['id']}",
-        "source": source,
-        "ref": issue or "(project or document comment)",
-        "url": comment.get("url") or "n/a",
-        "author": (comment.get("user") or {}).get("name") or "River",
-        "created_at": comment["created_at"],
+        "source": f"Linear {team_of(issue['id'])}",
+        "ref": issue["id"],
+        "url": f"{url}#comment-{comment['id'][:8]}" if url else "n/a",
+        "author": (comment.get("author") or {}).get("name") or "River",
+        "created_at": comment["createdAt"],
         "text": excerpt(comment["body"]),
     }
 
 
-def linear_items(pages: dict[str, list[dict]], email: str) -> list[dict]:
-    """River's comments addressed to an agent, each reported once.
+def linear_items(plan: dict, cursor: str, river: str) -> list[dict]:
+    """River's comments addressed to an agent, created after the cursor.
 
-    A comment counts only when it starts with "phagey:" or an @crew mention.
-    The PLT feed reads team PLT; the handle feed reads every comment containing
-    "phagey:", which also catches project and document comments.
+    A comment counts only when it starts with "phagey:" or an @crew mention,
+    and River is known by her Linear user id (comments carry no email).
     """
+    after = parse_time(cursor)
     items: dict[str, dict] = {}
-    for feed, source in (("plt", "Linear PLT"), ("handle", f"Linear {HANDLE}")):
-        for page in pages[feed]:
+    for issue in plan["fetch"]:
+        for page in comment_pages(issue["id"]):
             for comment in page["comments"]:
-                user = comment.get("user") or {}
                 body = comment.get("body") or ""
-                if (user.get("email") or "").lower() != email:
+                if (comment.get("author") or {}).get("id") != river:
                     continue
                 if is_agent_post(body) or not addresses_an_agent(body):
                     continue
-                if is_relayed_team(comment.get("issue_identifier")):
+                if parse_time(comment["createdAt"]) <= after:
                     continue
-                item = comment_item(comment, source)
+                item = comment_item(comment, issue)
                 items.setdefault(item["key"], item)
     return list(items.values())
 
 
-def read_pages() -> dict[str, list[dict]]:
+def read_listing() -> dict[str, list[dict]]:
     pages: dict[str, list[dict]] = {}
     for feed in FEEDS:
         files = sorted(PENDING_DIR.glob(f"{feed}-*.json"))
         if not files:
-            raise SweepError(f"run ran before the {feed} feed was ingested")
+            raise SweepError(f"the {feed} feed was not listed")
         pages[feed] = [json.loads(path.read_text()) for path in files]
     return pages
 
 
-def unread_pages_warning(pages: dict[str, list[dict]]) -> list[dict]:
-    """A feed whose last page still has more is truncated; say so, don't hide it."""
-    return [
-        {
-            "key": f"truncated:{feed}",
-            "source": "sweep",
-            "ref": f"{feed} feed",
-            "url": "n/a",
-            "author": "sweep",
-            "created_at": format_time(now()),
-            "text": f"The {feed} feed had more pages that were not read; older comments in this window may be missing.",
-        }
-        for feed, feed_pages in pages.items()
-        if feed_pages[-1].get("pagination", {}).get("has_next_page")
+def issues_to_read(listing: dict[str, list[dict]]) -> list[dict]:
+    """Each listed issue once, in feed order, minus teams covered elsewhere."""
+    chosen: dict[str, dict] = {}
+    for feed in FEEDS:
+        for page in listing[feed]:
+            for issue in page["issues"]:
+                team = team_of(issue["id"])
+                if team in RELAYED_TEAMS or (feed != "plt" and team == PLT_TEAM):
+                    continue
+                chosen.setdefault(
+                    issue["id"], {"id": issue["id"], "url": issue.get("url")}
+                )
+    return list(chosen.values())
+
+
+def read_plan() -> dict:
+    if not PLAN_FILE.exists():
+        raise SweepError("no plan for this run; run plan after listing every feed")
+    return json.loads(PLAN_FILE.read_text())
+
+
+def comment_pages(identifier: str) -> list[dict]:
+    files = sorted((COMMENTS_DIR / identifier).glob("*.json"))
+    if not files:
+        raise SweepError(
+            f"plan asked for {identifier}'s comments but none were ingested"
+        )
+    return [json.loads(path.read_text()) for path in files]
+
+
+def truncation_item(key: str, cursor: str, text: str) -> dict:
+    # The cursor in the key makes each run's truncation its own item, so the
+    # seen set doesn't hide a repeat.
+    return {
+        "key": f"truncated:{key}:{cursor}",
+        "source": "sweep",
+        "ref": key,
+        "url": "n/a",
+        "author": "sweep",
+        "created_at": format_time(now()),
+        "text": text,
+    }
+
+
+def unread_warnings(
+    listing: dict[str, list[dict]], plan: dict, cursor: str
+) -> list[dict]:
+    """Anything this run listed but did not read; say so, don't hide it."""
+    warnings = [
+        truncation_item(
+            f"{feed} feed",
+            cursor,
+            f"The {feed} issue list had more pages that were not read; comments on those issues may be missing.",
+        )
+        for feed, pages in listing.items()
+        if pages[-1].get("hasNextPage")
     ]
+    if plan["skipped"]:
+        warnings.append(
+            truncation_item(
+                "fetch cap",
+                cursor,
+                f"{len(plan['skipped'])} updated issue(s) were not read (cap {max_fetch()}): "
+                + ", ".join(plan["skipped"]),
+            )
+        )
+    for issue in plan["fetch"]:
+        if comment_pages(issue["id"])[-1].get("hasNextPage"):
+            warnings.append(
+                truncation_item(
+                    f"{issue['id']} comments",
+                    cursor,
+                    f"{issue['id']} had more comments that were not read.",
+                )
+            )
+    return warnings
 
 
 # ---- GitHub ----------------------------------------------------------------
@@ -441,21 +521,39 @@ def command_begin() -> str:
 def command_ingest(feed: str, raw: str) -> str:
     if feed not in FEEDS:
         raise SweepError(f"unknown feed {feed!r}; expected one of {', '.join(FEEDS)}")
-    try:
-        result = json.loads(raw)
-    except json.JSONDecodeError:
-        raise SweepError(
-            f"{feed} read did not return JSON: {raw.strip()[:200]!r}"
-        ) from None
-    if not isinstance(result, dict) or not isinstance(result.get("comments"), list):
-        # An authorization link or an error message has no comments list.
-        raise SweepError(
-            f"{feed} read returned no comments list: {raw.strip()[:200]!r}"
-        )
+    result = parse_result(raw, f"{feed} read")
+    if not isinstance(result.get("issues"), list):
+        # An authorization link or an error message has no issues list.
+        raise SweepError(f"{feed} read returned no issues list: {raw.strip()[:200]!r}")
     PENDING_DIR.mkdir(parents=True, exist_ok=True)
     pages = len(list(PENDING_DIR.glob(f"{feed}-*.json")))
-    (PENDING_DIR / f"{feed}-{pages + 1:02d}.json").write_text(raw)
-    return f"ingested {feed} page {pages + 1}: {len(result['comments'])} comment(s)"
+    (PENDING_DIR / f"{feed}-{pages + 1:02d}.json").write_text(json.dumps(result))
+    return f"ingested {feed} page {pages + 1}: {len(result['issues'])} issue(s)"
+
+
+def command_plan() -> str:
+    candidates = issues_to_read(read_listing())
+    fetch, skipped = candidates[: max_fetch()], candidates[max_fetch() :]
+    plan = {"fetch": fetch, "skipped": [issue["id"] for issue in skipped]}
+    PLAN_FILE.write_text(json.dumps(plan))
+    if not fetch:
+        return "NOTHING_TO_FETCH"
+    return "FETCH " + " ".join(issue["id"] for issue in fetch)
+
+
+def command_comments(identifier: str, raw: str) -> str:
+    if identifier not in {issue["id"] for issue in read_plan()["fetch"]}:
+        raise SweepError(f"{identifier} is not in this run's plan")
+    result = parse_result(raw, f"{identifier} comments read")
+    if not isinstance(result.get("comments"), list):
+        raise SweepError(
+            f"{identifier} comments read returned no comments list: {raw.strip()[:200]!r}"
+        )
+    folder = COMMENTS_DIR / identifier
+    folder.mkdir(parents=True, exist_ok=True)
+    pages = len(list(folder.glob("*.json")))
+    (folder / f"{pages + 1:02d}.json").write_text(json.dumps(result))
+    return f"ingested {identifier} comments page {pages + 1}: {len(result['comments'])} comment(s)"
 
 
 def command_run() -> str:
@@ -469,7 +567,8 @@ def sweep() -> str:
     if not RUN_LEASE.exists():
         raise SweepError("run without begin; there is no run lease")
     started = parse_time(RUN_LEASE.read_text().strip())
-    pages = read_pages()
+    listing = read_listing()
+    plan = read_plan()
     state = load_state()
     cursor = state["cursor"]
 
@@ -477,7 +576,11 @@ def sweep() -> str:
     health, health_reported = new_health_items(
         health_problems(), state["health_reported"]
     )
-    found = linear_items(pages, river_email()) + github + unread_pages_warning(pages)
+    found = (
+        linear_items(plan, cursor, river_id())
+        + github
+        + unread_warnings(listing, plan, cursor)
+    )
     found = [item for item in found if item["key"] not in state["seen"]]
 
     failures = state["consecutive_failures"] + 1 if github_problems else 0
@@ -559,6 +662,10 @@ def main(argv: list[str]) -> int:
             print(command_begin())
         elif command == "ingest":
             print(command_ingest(argv[2] if len(argv) > 2 else "", sys.stdin.read()))
+        elif command == "plan":
+            print(command_plan())
+        elif command == "comments" and len(argv) == 3:
+            print(command_comments(argv[2], sys.stdin.read()))
         elif command == "run":
             print(command_run())
         elif command == "fail":
