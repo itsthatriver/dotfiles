@@ -1,6 +1,6 @@
 +++
 name = "riv-relay"
-description = "Relay River's comments and checkbox ticks on Linear team RIV to Gas Town agents via gt mail"
+description = "Relay River's comments addressed to an agent (phagey: or @crew) on Linear team RIV to Gas Town agents via gt mail"
 version = 1
 
 [gate]
@@ -131,27 +131,23 @@ Do not escalate on failure; `relay.py` owns escalation.
 
 ## What gets relayed (reference)
 
-`relay.py` implements the convention from RIV-3:
+A comment is relayed, and so is a later edit to it, only when it starts with
+`phagey:` or an @-mention of a known crew agent (`@phagey`, `@gigi`); leading
+whitespace and case don't matter. This is River's RIV-199 Q11 decision: agents
+post, close issues, clear `needs-river` and tick boxes as River's user with no
+signature (retired 2026-12-01), so nothing else can be told apart from River.
+Every other comment, and every label, state or description change, updates
+state and sends no mail. Comments signed `Δ Delta` are older agent posts and
+are skipped too.
 
-- River's new comments, and edits to them. Comments containing `Δ Delta` are
-  agent posts and are skipped. **Known gap:** agents stopped signing posts on 2026-12-01 (direction from the CEO, no replacement
-  marker), so only older agent posts carry `Δ Delta`. Newer agent posts look like River's to this
-  script until another agent-post signal replaces it. Keep the deacon paused until then.
-- Description checkbox ticks, only while `needs-river` is set, after two runs
-  read the same text, as a list of the boxes that flipped.
-- `needs-river` removed with no River comment relayed since it was set.
-- Moves to a Done or Canceled state, unless the issue's latest comment is
-  signed `Δ Delta` and was posted within 10 minutes before the move. Agents
-  close issues as River's user, so that comment is the only sign the move was
-  theirs.
-
-Routing, first match wins: `@phagey` / `@gigi` in the comment, then a label
-`agent:<name>`, then an `Agent: monorepo/crew/<name>` line in the description,
-then `monorepo/crew/gigi`. A label or footer naming an agent that isn't in the
-town (no `~/gt/monorepo/crew/<name>` directory, for example
-`agent:claude-slack-web`) is skipped, so routing falls through to the next
-rule instead of failing the send. A `Bead: mo-…` line in the description is copied
-into the mail. Follow-ups on the same issue reply to its first mail.
+Routing, first match wins: `@phagey` / `@gigi` in the comment (`phagey:` is not
+a mention), then a label `agent:<name>`, then an `Agent: monorepo/crew/<name>`
+line in the description, then `monorepo/crew/phagey` (chief of staff, RIV-199
+Q10). A label or footer naming an
+agent that isn't in the town (no `~/gt/monorepo/crew/<name>` directory, for
+example `agent:claude-slack-web`) is skipped, so routing falls through to the
+next rule instead of failing the send. A `Bead: mo-…` line in the description
+is copied into the mail. Follow-ups on the same issue reply to its first mail.
 
 State lives in `~/gt/.runtime/riv-relay/state.json` and is written only after
 each mail is sent (or logged), so a failed send is retried next run.

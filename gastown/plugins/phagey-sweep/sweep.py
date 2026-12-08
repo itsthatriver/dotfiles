@@ -59,6 +59,14 @@ FEEDS = ("plt", "handle")
 # Handle used in River's requests to phagey; the gh script and the dog's
 # body_contains filter match it the same way.
 HANDLE = "phagey:"
+KNOWN_CREW = ("phagey", "gigi")
+# River's decision (RIV-199 Q11): a comment is for an agent only when it opens
+# with "phagey:" or an @crew mention. Agents post as River's user, unsigned, so
+# nothing else tells River's instructions apart from agents' own posts.
+AGENT_PREFIX = re.compile(
+    r"\s*(?:" + re.escape(HANDLE) + r"|@(?:" + "|".join(KNOWN_CREW) + r")\b)",
+    re.IGNORECASE,
+)
 # Agents post under River's account, so authorship can't separate them from
 # River. Until 2026-12-01 every agent post was signed with this marker (Linear
 # stores the leading "~" escaped, which the substring covers). Agents stopped
@@ -159,6 +167,10 @@ def is_agent_post(body: str) -> bool:
     return AGENT_SIGNATURE in body
 
 
+def addresses_an_agent(body: str) -> bool:
+    return AGENT_PREFIX.match(body) is not None
+
+
 def is_relayed_team(issue_identifier: str | None) -> bool:
     return bool(issue_identifier) and issue_identifier.split("-")[0] in RELAYED_TEAMS
 
@@ -177,10 +189,11 @@ def comment_item(comment: dict, source: str) -> dict:
 
 
 def linear_items(pages: dict[str, list[dict]], email: str) -> list[dict]:
-    """River's unsigned comments worth waking phagey for, each reported once.
+    """River's comments addressed to an agent, each reported once.
 
-    Every comment on the PLT feed counts. A comment on the handle feed counts
-    when it carries "phagey:", which also catches project and document comments.
+    A comment counts only when it starts with "phagey:" or an @crew mention.
+    The PLT feed reads team PLT; the handle feed reads every comment containing
+    "phagey:", which also catches project and document comments.
     """
     items: dict[str, dict] = {}
     for feed, source in (("plt", "Linear PLT"), ("handle", f"Linear {HANDLE}")):
@@ -190,11 +203,9 @@ def linear_items(pages: dict[str, list[dict]], email: str) -> list[dict]:
                 body = comment.get("body") or ""
                 if (user.get("email") or "").lower() != email:
                     continue
-                if is_agent_post(body):
+                if is_agent_post(body) or not addresses_an_agent(body):
                     continue
                 if is_relayed_team(comment.get("issue_identifier")):
-                    continue
-                if feed == "handle" and HANDLE not in body.lower():
                     continue
                 item = comment_item(comment, source)
                 items.setdefault(item["key"], item)

@@ -157,6 +157,76 @@ class RelayTest(unittest.TestCase):
         (self.gt_home / "calls.jsonl").unlink(missing_ok=True)
 
 
+class AddressedToAnAgent(RelayTest):
+    """Agents post as River's user, unsigned, so a comment reaches an agent only
+    when it starts with "phagey:" or an @-mention of a known crew agent."""
+
+    def relayed(self, *bodies):
+        self.baseline(issue())
+        self.run_once(
+            issue(
+                updated_at="2026-10-21T11:00:00.000Z",
+                comments=[
+                    comment(f"c{n}", body, f"2026-10-21T10:5{n}:00.000Z")
+                    for n, body in enumerate(bodies)
+                ],
+            )
+        )
+        return self.subjects()
+
+    def test_a_plain_comment_is_not_relayed(self):
+        self.assertEqual(self.relayed("Ship it."), [])
+
+    def test_a_plain_comment_is_recorded_so_it_is_not_read_again(self):
+        self.relayed("Ship it.")
+        later = issue(
+            updated_at="2026-10-21T11:00:00.000Z",
+            comments=[comment("c0", "Ship it.", "2026-10-21T10:50:00.000Z")],
+        )
+        self.assertEqual(self.run_once(later), "NOTHING_CHANGED")
+
+    def test_a_comment_starting_with_phagey_colon_is_relayed(self):
+        self.assertEqual(
+            self.relayed("phagey: ship it."),
+            ["[RIV-9] River commented: phagey: ship it."],
+        )
+
+    def test_a_comment_starting_with_a_crew_mention_is_relayed(self):
+        self.assertEqual(
+            self.relayed("@gigi ship it.", "@phagey hold it."),
+            [
+                "[RIV-9] River commented: @gigi ship it.",
+                "[RIV-9] River commented: @phagey hold it.",
+            ],
+        )
+
+    def test_leading_whitespace_and_case_do_not_matter(self):
+        self.assertEqual(
+            len(self.relayed("  \n PHAGEY: go", "\t@Gigi go")),
+            2,
+        )
+
+    def test_a_prefix_later_in_the_comment_is_not_enough(self):
+        self.assertEqual(self.relayed("Done, cc @gigi", "Note for phagey: later"), [])
+
+    def test_a_mention_of_someone_else_is_not_enough(self):
+        self.assertEqual(self.relayed("@marsha go", "@gigiolo go"), [])
+
+    def test_an_edit_that_adds_the_prefix_is_relayed(self):
+        self.relayed("Ship it.")
+        self.run_once(
+            issue(
+                updated_at="2026-10-21T11:05:00.000Z",
+                comments=[
+                    comment("c0", "phagey: ship it.", "2026-10-21T10:50:00.000Z")
+                ],
+            )
+        )
+        self.assertEqual(
+            self.subjects(), ["[RIV-9] River edited a comment: phagey: ship it."]
+        )
+
+
 class SignatureAndEdits(RelayTest):
     def test_agent_signed_comments_are_never_relayed(self):
         self.baseline(issue())
@@ -169,29 +239,33 @@ class SignatureAndEdits(RelayTest):
                         f"Picked this up.\n\n{SIGNATURE}",
                         "2026-10-21T10:59:00.000Z",
                     ),
-                    comment("c-river", "Ship it.", "2026-10-21T10:59:30.000Z"),
+                    comment("c-river", "phagey: Ship it.", "2026-10-21T10:59:30.000Z"),
                 ],
             )
         )
-        self.assertEqual(self.subjects(), ["[RIV-9] River commented: Ship it."])
+        self.assertEqual(self.subjects(), ["[RIV-9] River commented: phagey: Ship it."])
 
     def test_an_edit_to_a_relayed_comment_is_relayed_again(self):
         self.baseline(issue())
         first = issue(
             updated_at="2026-10-21T11:00:00.000Z",
-            comments=[comment("c1", "Use option A", "2026-10-21T10:59:00.000Z")],
+            comments=[
+                comment("c1", "phagey: Use option A", "2026-10-21T10:59:00.000Z")
+            ],
         )
         self.run_once(first)
         edited = issue(
             updated_at="2026-10-21T11:05:00.000Z",
-            comments=[comment("c1", "Use option B", "2026-10-21T10:59:00.000Z")],
+            comments=[
+                comment("c1", "phagey: Use option B", "2026-10-21T10:59:00.000Z")
+            ],
         )
         self.run_once(edited)
         self.assertEqual(
             self.subjects(),
             [
-                "[RIV-9] River commented: Use option A",
-                "[RIV-9] River edited a comment: Use option B",
+                "[RIV-9] River commented: phagey: Use option A",
+                "[RIV-9] River edited a comment: phagey: Use option B",
             ],
         )
 
@@ -200,13 +274,17 @@ class SignatureAndEdits(RelayTest):
         self.run_once(
             issue(
                 updated_at="2026-10-21T11:00:00.000Z",
-                comments=[comment("c1", "Use option A", "2026-10-21T10:59:00.000Z")],
+                comments=[
+                    comment("c1", "phagey: Use option A", "2026-10-21T10:59:00.000Z")
+                ],
             )
         )
         self.run_once(
             issue(
                 updated_at="2026-10-21T11:05:00.000Z",
-                comments=[comment("c1", "Use option B", "2026-10-21T10:59:00.000Z")],
+                comments=[
+                    comment("c1", "phagey: Use option B", "2026-10-21T10:59:00.000Z")
+                ],
             )
         )
         edit_body = self.mails()[1]["stdin"]
@@ -215,7 +293,7 @@ class SignatureAndEdits(RelayTest):
 
     def test_subject_carries_the_first_60_characters_on_one_line(self):
         self.baseline(issue())
-        body = "Line one\nline two " + "x" * 80
+        body = "phagey: Line one\nline two " + "x" * 80
         self.run_once(
             issue(
                 updated_at="2026-10-21T11:00:00.000Z",
@@ -224,60 +302,17 @@ class SignatureAndEdits(RelayTest):
         )
         self.assertEqual(
             self.subjects(),
-            ["[RIV-9] River commented: " + ("Line one line two " + "x" * 80)[:60]],
+            [
+                "[RIV-9] River commented: "
+                + ("phagey: Line one line two " + "x" * 80)[:60]
+            ],
         )
-
-
-class Checkboxes(RelayTest):
-    BEFORE = "Steps:\n- [ ] Move ML issues\n- [ ] Close PLT-1777"
-    AFTER = "Steps:\n- [X] Move ML issues\n- [ ] Close PLT-1777"
-
-    def test_ticks_wait_for_two_identical_reads_then_send_only_the_flips(self):
-        self.baseline(issue(labels=["needs-river"], description=self.BEFORE))
-        ticked = issue(
-            updated_at="2026-10-21T11:00:00.000Z",
-            labels=["needs-river"],
-            description=self.AFTER,
-        )
-        self.run_once(ticked)
-        self.assertEqual(
-            self.mails(), [], "the first read of a change only arms the debounce"
-        )
-        self.run_once(ticked)
-        mail = self.mails()[0]
-        self.assertEqual(self.subjects(), ["[RIV-9] River ticked boxes: 1 changed"])
-        self.assertIn("[x] Move ML issues", mail["stdin"])
-        self.assertNotIn("Close PLT-1777", mail["stdin"])
-        self.assertEqual(self.run_once(ticked), "NOTHING_CHANGED")
-
-    def test_a_burst_of_ticks_becomes_one_mail(self):
-        self.baseline(issue(labels=["needs-river"], description=self.BEFORE))
-        self.run_once(
-            issue(
-                updated_at="2026-10-21T11:00:00.000Z",
-                labels=["needs-river"],
-                description=self.AFTER,
-            )
-        )
-        both = self.AFTER.replace("- [ ] Close", "- [X] Close")
-        burst = issue(
-            updated_at="2026-10-21T11:01:00.000Z",
-            labels=["needs-river"],
-            description=both,
-        )
-        self.run_once(burst)
-        self.run_once(burst)
-        self.assertEqual(self.subjects(), ["[RIV-9] River ticked boxes: 2 changed"])
-
-    def test_description_changes_are_ignored_without_needs_river(self):
-        self.baseline(issue(description=self.BEFORE))
-        ticked = issue(updated_at="2026-10-21T11:00:00.000Z", description=self.AFTER)
-        self.run_once(ticked)
-        self.run_once(ticked)
-        self.assertEqual(self.mails(), [])
 
 
 class Routing(RelayTest):
+    # "phagey:" makes a comment relayable but is not a mention, so it leaves
+    # routing to the label, footer and default rules: the agent that owns the
+    # issue acts on River's answer, and phagey (chief of staff) takes the rest.
     FOOTER = "Body\n\nAgent: monorepo/crew/phagey\nBead: mo-iprp6b.95"
 
     def route_of(self, body, labels=(), description=""):
@@ -300,45 +335,47 @@ class Routing(RelayTest):
 
     def test_a_label_wins_over_the_footer(self):
         mail = self.route_of(
-            "Looks good", labels=["agent:gigi"], description=self.FOOTER
+            "phagey: Looks good", labels=["agent:gigi"], description=self.FOOTER
         )
         self.assertEqual(mail["args"][2], "monorepo/crew/gigi")
 
     def test_the_footer_wins_over_the_default(self):
-        mail = self.route_of("Looks good", description=self.FOOTER)
+        mail = self.route_of("phagey: Looks good", description=self.FOOTER)
         self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
         self.assertIn("Bead: mo-iprp6b.95", mail["stdin"])
 
-    def test_default_recipient_is_gigi(self):
-        mail = self.route_of("Looks good")
-        self.assertEqual(mail["args"][2], "monorepo/crew/gigi")
+    def test_default_recipient_is_phagey_the_chief_of_staff(self):
+        mail = self.route_of("phagey: Looks good")
+        self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
         self.assertIn("Bead: none", mail["stdin"])
 
     def test_a_label_for_an_agent_outside_the_town_falls_through_to_the_footer(self):
         mail = self.route_of(
-            "Looks good", labels=["agent:claude-slack-web"], description=self.FOOTER
+            "phagey: Looks good",
+            labels=["agent:claude-slack-web"],
+            description=self.FOOTER,
         )
         self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
 
     def test_a_label_for_an_agent_outside_the_town_falls_through_to_the_default(self):
-        mail = self.route_of("Looks good", labels=["agent:claude-slack-web"])
-        self.assertEqual(mail["args"][2], "monorepo/crew/gigi")
+        mail = self.route_of("phagey: Looks good", labels=["agent:claude-slack-web"])
+        self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
 
     def test_a_footer_naming_an_agent_outside_the_town_falls_through_to_the_default(
         self,
     ):
         mail = self.route_of(
-            "Looks good", description="Body\n\nAgent: monorepo/crew/nobody"
+            "phagey: Looks good", description="Body\n\nAgent: monorepo/crew/nobody"
         )
-        self.assertEqual(mail["args"][2], "monorepo/crew/gigi")
+        self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
 
     def test_a_label_routes_to_crew_in_another_rig(self):
-        mail = self.route_of("Looks good", labels=["agent:lovelace"])
+        mail = self.route_of("phagey: Looks good", labels=["agent:lovelace"])
         self.assertEqual(mail["args"][2], "ml/crew/lovelace")
 
     def test_a_footer_routes_to_crew_in_another_rig(self):
         mail = self.route_of(
-            "Looks good", description="Body\n\nAgent: ml/crew/lovelace"
+            "phagey: Looks good", description="Body\n\nAgent: ml/crew/lovelace"
         )
         self.assertEqual(mail["args"][2], "ml/crew/lovelace")
 
@@ -350,7 +387,7 @@ class Routing(RelayTest):
         # marsha has a workspace in both rigs; the label alone can't say which.
         self.add_crew("blog/crew/marsha", "dotfiles/crew/marsha")
         mail = self.route_of(
-            "Looks good",
+            "phagey: Looks good",
             labels=["agent:marsha"],
             description="Body\n\nAgent: dotfiles/crew/marsha",
         )
@@ -360,8 +397,8 @@ class Routing(RelayTest):
         self,
     ):
         self.add_crew("blog/crew/marsha", "dotfiles/crew/marsha")
-        mail = self.route_of("Looks good", labels=["agent:marsha"])
-        self.assertEqual(mail["args"][2], "monorepo/crew/gigi")
+        mail = self.route_of("phagey: Looks good", labels=["agent:marsha"])
+        self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
 
     def test_a_mention_routes_to_crew_in_another_rig(self):
         (self.town / "monorepo/crew/gigi").rmdir()
@@ -375,7 +412,7 @@ class Routing(RelayTest):
         self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
 
     def test_an_email_address_is_not_a_mention(self):
-        mail = self.route_of("cc ops@gigi.example", description=self.FOOTER)
+        mail = self.route_of("phagey: cc ops@gigi.example", description=self.FOOTER)
         self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
 
     def test_mail_body_carries_text_url_ids_and_parent(self):
@@ -386,7 +423,7 @@ class Routing(RelayTest):
                 comments=[
                     comment(
                         "5a57a400-337b",
-                        "Full text here",
+                        "phagey: Full text here",
                         "2026-10-21T10:59:00.000Z",
                         "p-1",
                     )
@@ -394,91 +431,69 @@ class Routing(RelayTest):
             )
         )
         body = self.mails()[0]["stdin"]
-        self.assertIn("Full text here", body)
+        self.assertIn("phagey: Full text here", body)
         self.assertIn("https://linear.app/arcadedev/issue/RIV-9#comment-5a57a400", body)
         self.assertIn("Comment ID: 5a57a400-337b", body)
         self.assertIn("Parent comment ID: p-1", body)
 
 
-class LabelAndStateChanges(RelayTest):
-    def test_river_clearing_needs_river_without_a_comment_is_relayed(self):
-        self.baseline(issue(labels=["needs-river"]))
-        self.run_once(issue(updated_at="2026-10-21T11:00:00.000Z"))
-        self.assertEqual(self.subjects(), ["[RIV-9] River cleared needs-river"])
+class StateChangesAreSilent(RelayTest):
+    """Agents clear labels, close issues and tick boxes under River's account,
+    so none of these can be attributed to her. They update state and send no mail."""
 
-    def test_clearing_after_a_relayed_river_comment_is_not_echoed(self):
-        self.baseline(issue(labels=["needs-river"]))
-        answered = [comment("c1", "B, go", "2026-10-21T10:59:00.000Z")]
-        self.run_once(
+    BEFORE = "Steps:\n- [ ] Move ML issues\n- [ ] Close PLT-1777"
+    AFTER = "Steps:\n- [X] Move ML issues\n- [ ] Close PLT-1777"
+
+    def assert_silent(self, before, after):
+        self.baseline(before)
+        self.run_once(after)
+        self.run_once(after)
+        self.assertEqual(self.mails(), [])
+        self.assertEqual(self.run_once(after), "NOTHING_CHANGED")
+
+    def test_clearing_needs_river_sends_nothing(self):
+        self.assert_silent(
+            issue(labels=["needs-river"]),
+            issue(updated_at="2026-10-21T11:00:00.000Z"),
+        )
+
+    def test_moving_to_done_sends_nothing(self):
+        self.assert_silent(
+            issue(),
+            issue(updated_at="2026-10-21T11:00:00.000Z", state=("Done", "completed")),
+        )
+
+    def test_canceling_sends_nothing(self):
+        self.assert_silent(
+            issue(),
+            issue(
+                updated_at="2026-10-21T11:00:00.000Z", state=("Canceled", "canceled")
+            ),
+        )
+
+    def test_ticking_checkboxes_sends_nothing(self):
+        self.assert_silent(
+            issue(labels=["needs-river"], description=self.BEFORE),
             issue(
                 updated_at="2026-10-21T11:00:00.000Z",
                 labels=["needs-river"],
-                comments=answered,
-            )
+                description=self.AFTER,
+            ),
         )
-        picked_up = answered + [
-            comment("c2", f"On it.\n\n{SIGNATURE}", "2026-10-21T11:02:00.000Z")
-        ]
-        self.run_once(issue(updated_at="2026-10-21T11:03:00.000Z", comments=picked_up))
-        self.assertEqual(self.subjects(), ["[RIV-9] River commented: B, go"])
 
-    def test_moving_to_done_is_relayed_once(self):
-        self.baseline(issue())
-        done = issue(updated_at="2026-10-21T11:00:00.000Z", state=("Done", "completed"))
-        self.run_once(done)
-        self.run_once(
-            issue(updated_at="2026-10-21T11:05:00.000Z", state=("Done", "completed"))
-        )
-        self.assertEqual(self.subjects(), ["[RIV-9] River closed it: Done"])
-
-
-class ClosesByAgents(RelayTest):
-    def close_with(self, *comments, state=("Done", "completed"), **fields):
+    def test_a_comment_with_a_close_is_still_relayed(self):
         self.baseline(issue())
         self.run_once(
             issue(
                 updated_at="2026-10-21T11:00:00.000Z",
-                state=state,
-                comments=comments,
-                **fields,
+                state=("Done", "completed"),
+                comments=[
+                    comment("c1", "phagey: not needed.", "2026-10-21T10:59:00.000Z")
+                ],
             )
         )
-        return self.subjects()
-
-    def test_a_close_right_after_an_agent_signed_comment_is_skipped(self):
-        signed = comment(
-            "c-agent", f"Merged, closing.\n\n{SIGNATURE}", "2026-10-21T10:58:00.000Z"
-        )
-        self.assertEqual(self.close_with(signed), [])
-
-    def test_river_canceling_without_a_comment_is_relayed(self):
         self.assertEqual(
-            self.close_with(state=("Canceled", "canceled")),
-            ["[RIV-9] River closed it: Canceled"],
-        )
-
-    def test_river_closing_after_her_own_comment_is_relayed(self):
-        unsigned = comment("c-river", "Not needed.", "2026-10-21T10:59:00.000Z")
-        self.assertEqual(
-            self.close_with(unsigned),
-            ["[RIV-9] River commented: Not needed.", "[RIV-9] River closed it: Done"],
-        )
-
-    def test_a_close_long_after_an_agent_signed_comment_is_relayed(self):
-        stale = comment(
-            "c-agent", f"Picked this up.\n\n{SIGNATURE}", "2026-10-21T10:30:00.000Z"
-        )
-        self.assertEqual(self.close_with(stale), ["[RIV-9] River closed it: Done"])
-
-    def test_an_agent_comment_after_river_marked_it_done_is_not_her_close(self):
-        reaction = comment(
-            "c-agent",
-            f"Noted, closing the bead.\n\n{SIGNATURE}",
-            "2026-10-21T11:00:00.000Z",
-        )
-        self.assertEqual(
-            self.close_with(reaction, completed_at="2026-10-21T10:57:00.000Z"),
-            ["[RIV-9] River closed it: Done"],
+            self.subjects(), ["[RIV-9] River commented: phagey: not needed."]
         )
 
 
@@ -498,15 +513,17 @@ class CursorAndChecks(RelayTest):
             ident="RIV-2",
             updated_at="2026-10-21T12:01:00.000Z",
             comments=[
-                comment("old", "Before the cursor", "2026-10-21T11:00:00.000Z"),
-                comment("new", "Inside the overlap", "2026-10-21T11:58:00.000Z"),
+                comment("old", "phagey: Before the cursor", "2026-10-21T11:00:00.000Z"),
+                comment(
+                    "new", "phagey: Inside the overlap", "2026-10-21T11:58:00.000Z"
+                ),
             ],
         )
         self.run_once(
             issue(ident="RIV-1", updated_at="2026-10-21T12:00:00.000Z"), new_issue
         )
         self.assertEqual(
-            self.subjects(), ["[RIV-2] River commented: Inside the overlap"]
+            self.subjects(), ["[RIV-2] River commented: phagey: Inside the overlap"]
         )
 
     def test_issues_read_in_the_same_run_share_one_cursor(self):
@@ -517,16 +534,22 @@ class CursorAndChecks(RelayTest):
             issue(
                 ident="RIV-2",
                 updated_at="2026-10-19T12:00:00.000Z",
-                comments=[comment("c1", "Older issue", "2026-10-19T11:00:00.000Z")],
+                comments=[
+                    comment("c1", "phagey: Older issue", "2026-10-19T11:00:00.000Z")
+                ],
             ),
         ]
         self.run_once(*newest_first)
-        self.assertIn("[RIV-2] River commented: Older issue", self.dry_run_log())
+        self.assertIn(
+            "[RIV-2] River commented: phagey: Older issue", self.dry_run_log()
+        )
 
     def test_fresh_delivery_does_not_replay_history(self):
         self.deliver_for_real()
         self.run_once(
-            issue(comments=[comment("c1", "Old news", "2026-10-01T00:00:00.000Z")])
+            issue(
+                comments=[comment("c1", "phagey: Old news", "2026-10-01T00:00:00.000Z")]
+            )
         )
         self.assertEqual(self.mails(), [])
 
@@ -569,7 +592,9 @@ class FetchCap(RelayTest):
             issue(
                 ident=f"RIV-{n}",
                 updated_at=f"2099-01-02T1{n}:00:00.000Z",
-                comments=[comment(f"c{n}", f"Note {n}", f"2099-01-02T1{n}:00:00.000Z")],
+                comments=[
+                    comment(f"c{n}", f"phagey: note {n}", f"2099-01-02T1{n}:00:00.000Z")
+                ],
             )
             for n in (1, 2, 3)
         ]
@@ -619,28 +644,32 @@ class DeliveryAndFailures(RelayTest):
         # Relayed promptly, so not marked late; LateRelays covers lateness.
         self.set_clock("2026-10-01T00:30:00.000Z")
         self.run_once(
-            issue(comments=[comment("c1", "Old news", "2026-10-01T00:00:00.000Z")])
+            issue(
+                comments=[comment("c1", "phagey: Old news", "2026-10-01T00:00:00.000Z")]
+            )
         )
         self.assertEqual(self.gt_calls(), [])
         log = (self.home / "dry-run.log").read_text()
-        self.assertIn("WOULD SEND to monorepo/crew/gigi", log)
-        self.assertIn("Subject: [RIV-9] River commented: Old news", log)
+        self.assertIn("WOULD SEND to monorepo/crew/phagey", log)
+        self.assertIn("Subject: [RIV-9] River commented: phagey: Old news", log)
 
     def test_flipping_to_delivery_after_a_dry_run_sends_only_new_events(self):
         self.run_once(
-            issue(comments=[comment("c1", "Old news", "2026-10-01T00:00:00.000Z")])
+            issue(
+                comments=[comment("c1", "phagey: Old news", "2026-10-01T00:00:00.000Z")]
+            )
         )
         self.deliver_for_real()
         self.run_once(
             issue(
                 updated_at="2026-10-21T11:00:00.000Z",
                 comments=[
-                    comment("c1", "Old news", "2026-10-01T00:00:00.000Z"),
-                    comment("c2", "Fresh", "2026-10-21T10:59:00.000Z"),
+                    comment("c1", "phagey: Old news", "2026-10-01T00:00:00.000Z"),
+                    comment("c2", "phagey: Fresh", "2026-10-21T10:59:00.000Z"),
                 ],
             )
         )
-        self.assertEqual(self.subjects(), ["[RIV-9] River commented: Fresh"])
+        self.assertEqual(self.subjects(), ["[RIV-9] River commented: phagey: Fresh"])
         self.assertNotIn(
             "--reply-to",
             self.mails()[0]["args"],
@@ -649,12 +678,13 @@ class DeliveryAndFailures(RelayTest):
 
     def test_follow_ups_thread_onto_the_first_mail(self):
         self.baseline(issue())
-        first = [comment("c1", "One", "2026-10-21T10:59:00.000Z")]
+        first = [comment("c1", "phagey: One", "2026-10-21T10:59:00.000Z")]
         self.run_once(issue(updated_at="2026-10-21T11:00:00.000Z", comments=first))
         self.run_once(
             issue(
                 updated_at="2026-10-21T11:05:00.000Z",
-                comments=first + [comment("c2", "Two", "2026-10-21T11:04:00.000Z")],
+                comments=first
+                + [comment("c2", "phagey: Two", "2026-10-21T11:04:00.000Z")],
             )
         )
         second = self.mails()[1]["args"]
@@ -664,7 +694,7 @@ class DeliveryAndFailures(RelayTest):
         self.baseline(issue())
         changed = issue(
             updated_at="2026-10-21T11:00:00.000Z",
-            comments=[comment("c1", "Retry me", "2026-10-21T10:59:00.000Z")],
+            comments=[comment("c1", "phagey: Retry me", "2026-10-21T10:59:00.000Z")],
         )
         (self.gt_home / "FAIL").touch()
         with self.assertRaises(self.relay.RelayError):
@@ -674,7 +704,9 @@ class DeliveryAndFailures(RelayTest):
         )
         (self.gt_home / "FAIL").unlink()
         self.run_once(changed)
-        self.assertEqual(self.subjects(), ["[RIV-9] River commented: Retry me"] * 2)
+        self.assertEqual(
+            self.subjects(), ["[RIV-9] River commented: phagey: Retry me"] * 2
+        )
 
     def test_five_failures_in_a_row_escalate_once(self):
         for _ in range(7):
@@ -729,7 +761,7 @@ class LateRelays(RelayTest):
         self.run_once(
             issue(
                 updated_at="2026-10-21T11:00:00.000Z",
-                comments=[comment("c1", "Go ahead and sling it", created_at)],
+                comments=[comment("c1", "phagey: Go ahead and sling it", created_at)],
             )
         )
 
@@ -738,7 +770,7 @@ class LateRelays(RelayTest):
         self.relay_comment_written_at("2026-10-21T10:59:00.000Z")
         self.assertEqual(
             self.subjects(),
-            ["[RIV-9] River commented (25h late): Go ahead and sling it"],
+            ["[RIV-9] River commented (25h late): phagey: Go ahead and sling it"],
         )
         body = self.mails()[0]["stdin"]
         self.assertIn(
@@ -752,7 +784,7 @@ class LateRelays(RelayTest):
         self.relay_comment_written_at("2026-10-21T10:59:00.000Z")
         self.assertEqual(
             self.subjects(),
-            ["[RIV-9] River commented (4d late): Go ahead and sling it"],
+            ["[RIV-9] River commented (4d late): phagey: Go ahead and sling it"],
         )
 
     def test_an_edit_of_an_old_comment_is_not_marked_late(self):
@@ -763,12 +795,15 @@ class LateRelays(RelayTest):
             issue(
                 updated_at="2026-10-25T10:59:00.000Z",
                 comments=[
-                    comment("c1", "Actually, hold off", "2026-10-21T10:59:00.000Z")
+                    comment(
+                        "c1", "phagey: Actually, hold off", "2026-10-21T10:59:00.000Z"
+                    )
                 ],
             )
         )
         self.assertEqual(
-            self.subjects()[-1], "[RIV-9] River edited a comment: Actually, hold off"
+            self.subjects()[-1],
+            "[RIV-9] River edited a comment: phagey: Actually, hold off",
         )
         self.assertNotIn("Late:", self.mails()[-1]["stdin"])
 
@@ -776,7 +811,7 @@ class LateRelays(RelayTest):
         self.set_clock("2026-10-21T11:58:59.000Z")
         self.relay_comment_written_at("2026-10-21T10:59:00.000Z")
         self.assertEqual(
-            self.subjects(), ["[RIV-9] River commented: Go ahead and sling it"]
+            self.subjects(), ["[RIV-9] River commented: phagey: Go ahead and sling it"]
         )
         self.assertNotIn("Late:", self.mails()[0]["stdin"])
 
