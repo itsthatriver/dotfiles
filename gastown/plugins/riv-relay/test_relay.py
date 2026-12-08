@@ -311,7 +311,8 @@ class SignatureAndEdits(RelayTest):
 
 class Routing(RelayTest):
     # "phagey:" makes a comment relayable but is not a mention, so it leaves
-    # routing to the label, footer and default rules.
+    # routing to the label, footer and default rules: the agent that owns the
+    # issue acts on River's answer, and phagey (chief of staff) takes the rest.
     FOOTER = "Body\n\nAgent: monorepo/crew/phagey\nBead: mo-iprp6b.95"
 
     def route_of(self, body, labels=(), description=""):
@@ -343,9 +344,9 @@ class Routing(RelayTest):
         self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
         self.assertIn("Bead: mo-iprp6b.95", mail["stdin"])
 
-    def test_default_recipient_is_gigi(self):
+    def test_default_recipient_is_phagey_the_chief_of_staff(self):
         mail = self.route_of("phagey: Looks good")
-        self.assertEqual(mail["args"][2], "monorepo/crew/gigi")
+        self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
         self.assertIn("Bead: none", mail["stdin"])
 
     def test_a_label_for_an_agent_outside_the_town_falls_through_to_the_footer(self):
@@ -358,7 +359,7 @@ class Routing(RelayTest):
 
     def test_a_label_for_an_agent_outside_the_town_falls_through_to_the_default(self):
         mail = self.route_of("phagey: Looks good", labels=["agent:claude-slack-web"])
-        self.assertEqual(mail["args"][2], "monorepo/crew/gigi")
+        self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
 
     def test_a_footer_naming_an_agent_outside_the_town_falls_through_to_the_default(
         self,
@@ -366,7 +367,7 @@ class Routing(RelayTest):
         mail = self.route_of(
             "phagey: Looks good", description="Body\n\nAgent: monorepo/crew/nobody"
         )
-        self.assertEqual(mail["args"][2], "monorepo/crew/gigi")
+        self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
 
     def test_a_label_routes_to_crew_in_another_rig(self):
         mail = self.route_of("phagey: Looks good", labels=["agent:lovelace"])
@@ -397,7 +398,7 @@ class Routing(RelayTest):
     ):
         self.add_crew("blog/crew/marsha", "dotfiles/crew/marsha")
         mail = self.route_of("phagey: Looks good", labels=["agent:marsha"])
-        self.assertEqual(mail["args"][2], "monorepo/crew/gigi")
+        self.assertEqual(mail["args"][2], "monorepo/crew/phagey")
 
     def test_a_mention_routes_to_crew_in_another_rig(self):
         (self.town / "monorepo/crew/gigi").rmdir()
@@ -649,7 +650,7 @@ class DeliveryAndFailures(RelayTest):
         )
         self.assertEqual(self.gt_calls(), [])
         log = (self.home / "dry-run.log").read_text()
-        self.assertIn("WOULD SEND to monorepo/crew/gigi", log)
+        self.assertIn("WOULD SEND to monorepo/crew/phagey", log)
         self.assertIn("Subject: [RIV-9] River commented: phagey: Old news", log)
 
     def test_flipping_to_delivery_after_a_dry_run_sends_only_new_events(self):

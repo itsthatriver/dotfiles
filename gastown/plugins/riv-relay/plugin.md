@@ -142,7 +142,8 @@ are skipped too.
 
 Routing, first match wins: `@phagey` / `@gigi` in the comment (`phagey:` is not
 a mention), then a label `agent:<name>`, then an `Agent: monorepo/crew/<name>`
-line in the description, then `monorepo/crew/gigi`. A label or footer naming an
+line in the description, then `monorepo/crew/phagey` (chief of staff, RIV-199
+Q10). A label or footer naming an
 agent that isn't in the town (no `~/gt/monorepo/crew/<name>` directory, for
 example `agent:claude-slack-web`) is skipped, so routing falls through to the
 next rule instead of failing the send. A `Bead: mo-…` line in the description

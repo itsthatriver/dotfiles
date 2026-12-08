@@ -61,7 +61,9 @@ TOWN = Path(os.environ.get("RIV_RELAY_TOWN", Path.home() / "gt"))
 # keeps newer agent posts from reading as River's instructions.
 AGENT_SIGNATURE = "Δ Delta"
 KNOWN_CREW = ("phagey", "gigi")
-DEFAULT_RECIPIENT = "monorepo/crew/gigi"
+# phagey is chief of staff over the crew (RIV-199 Q10), so it takes what no
+# label or footer assigns to another agent.
+DEFAULT_RECIPIENT = "monorepo/crew/phagey"
 CURSOR_OVERLAP = timedelta(minutes=5)
 # A relay this long after River wrote is flagged, because outages (spend caps,
 # expired auth, failed snapshots) can hold comments back for days and a stale
