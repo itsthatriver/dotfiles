@@ -58,6 +58,18 @@ line.
    handed off on the item itself. Delegating the work doesn't hand off the outcome (see
    rule 8). A new session that takes over an item acknowledges again only if the owner
    changed.
+
+   A PR can be handed to someone outside River's agents. The `handed-off` label marks
+   it: River, the new owner, or an agent on River's instruction adds it, even when River
+   authored the PR. From then on it belongs to someone else, and River's agents stop
+   managing it. They don't refresh it, merge main, re-gate, push, reply on threads, post
+   READY or status, ask for merge, or send feedback alerts, and it leaves every watch
+   list. The agent that notices posts one line on the PR, once: "Handed to <name>;
+   River's agents will no longer push, reply or post here. Remove the handed-off label
+   to hand it back." If it has unpushed work, it pushes that to a separate branch, never
+   the PR branch, and names the branch in the same line. The bead closes with "handed to
+   <name>". When the label is removed, agents resume and acknowledge once, after a fresh
+   check against current main.
 6. **Close the loop with evidence.** When it's finished, say so where the ask was made,
    with a SHA, a link or the result. Then resolve the thread or issue if it's yours to
    resolve. When River answers an Ask issue, the agent that acts on the answer moves it
