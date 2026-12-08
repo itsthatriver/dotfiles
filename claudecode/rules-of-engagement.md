@@ -61,8 +61,8 @@ line.
 6. **Close the loop with evidence.** When it's finished, say so where the ask was made,
    with a SHA, a link or the result. Then resolve the thread or issue if it's yours to
    resolve. When River answers an Ask issue, the agent that acts on the answer moves it
-   to In Review when it starts, then to Done, removing `needs-river` in the same step,
-   when it's finished. If it needs River again, the agent moves it back to Todo with
+   to In Review when it starts, removing `needs-river` in the same step, and to Done when
+   it's finished. If it needs River again, the agent moves it back to Todo with
    `needs-river`. `needs-river` is only ever on an open issue that is waiting on River.
 7. **Communicate first, then act.** Announce first, then work. Report decisions and changes
    that need someone to act promptly, and don't batch them into a later summary.
@@ -94,8 +94,8 @@ herself; the agent that acts does.
 |--------|---------|
 | In Progress | Needs her response, and is in the top 5 most urgent. Never more than 5; phagey ranks and rebalances. |
 | Todo | Needs her response, but isn't in the top 5. |
-| In Review | She has answered, or the ball is otherwise with agents, and an agent is processing it. |
-| Done | Nothing more is needed from her. Remove `needs-river` in the same step. |
+| In Review | She has answered, or the ball is otherwise with agents, and an agent is processing it. Remove `needs-river` when moving here. |
+| Done | Nothing more is needed from her. |
 
 If processing finds she's needed again, the issue goes back to Todo (phagey re-ranks)
 with `needs-river`. So `needs-river` is on an issue exactly when it is in Todo or
