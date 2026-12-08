@@ -129,12 +129,16 @@ def load_repos() -> dict[str, str]:
 
 
 def run(binary: str, args: list[str], stdin: str | None = None) -> str:
-    result = subprocess.run(
-        [binary, *args], input=stdin, capture_output=True, text=True
-    )
+    name = Path(binary).name
+    try:
+        result = subprocess.run(
+            [binary, *args], input=stdin, capture_output=True, text=True
+        )
+    except OSError as error:
+        raise PrFeedbackError(f"{name} could not start: {error}") from error
     if result.returncode != 0:
         raise PrFeedbackError(
-            f"{Path(binary).name} {' '.join(args[:2])} failed ({result.returncode}): {result.stderr.strip()}"
+            f"{name} {' '.join(args[:2])} failed ({result.returncode}): {result.stderr.strip()}"
         )
     return result.stdout
 

@@ -558,6 +558,13 @@ class Failures(PrFeedbackTest):
         self.assertEqual(self.escalations(), [])
         self.assertIn("WOULD ESCALATE", (self.home / "dry-run.log").read_text())
 
+    def test_a_missing_gh_counts_as_a_failed_run(self):
+        self.env["PR_FEEDBACK_GH"] = "/nonexistent/gh"
+        result = self.run_plugin()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("gh", result.stderr)
+        self.assertEqual(self.state()["consecutive_failures"], 1)
+
     def test_a_good_run_resets_the_failure_count(self):
         (self.gh_home / "FAIL").touch()
         for run_number in range(4):
