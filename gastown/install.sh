@@ -38,6 +38,7 @@ link_plugin() {
 
 link_plugin riv-relay plugin.md relay.py
 link_plugin review-inbox plugin.md review_inbox.py
+link_plugin pr-feedback plugin.md pr_feedback.py
 link_plugin slack-triage plugin.md slack_triage.py
 
 # phagey-sweep, plugin.md and the good-morning skill all call the delegate
