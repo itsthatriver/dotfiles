@@ -108,6 +108,9 @@ SEEN_RETENTION = timedelta(days=7)
 # A health problem is mailed when it appears, and again if it outlasts this.
 HEALTH_REMIND_AFTER = timedelta(hours=6)
 FAIL_MAIL_AT = 3
+# An issue the cap or a page limit left unread is carried to the next run; only
+# one still unread after this many runs is mailed (and then dropped).
+UNREAD_REPORT_AFTER_RUNS = 3
 EXCERPT_CHARS = 300
 DEFAULT_MIN_DISK_GIB = 60
 
@@ -140,6 +143,7 @@ def load_state() -> dict:
         "consecutive_failures": 0,
         "seen": {},
         "health_reported": {},
+        "unread": {},
     }
 
 
@@ -256,15 +260,16 @@ def comment_item(comment: dict, issue: dict) -> dict:
     }
 
 
-def linear_items(plan: dict, cursor: str, river: str) -> list[dict]:
-    """River's comments addressed to an agent, created after the cursor.
+def linear_items(plan: dict, river: str) -> list[dict]:
+    """River's comments addressed to an agent, created after each issue's own
+    cursor (an issue carried over from an earlier run keeps that run's cursor).
 
     A comment counts only when it starts with "phagey:" or an @crew mention,
     and River is known by her Linear user id (comments carry no email).
     """
-    after = parse_time(cursor)
     items: dict[str, dict] = {}
     for issue in plan["fetch"]:
+        after = parse_time(issue["after"])
         for page in comment_pages(issue["id"]):
             for comment in page["comments"]:
                 body = comment.get("body") or ""
@@ -338,11 +343,10 @@ def truncation_item(key: str, cursor: str, text: str) -> dict:
     }
 
 
-def unread_warnings(
-    listing: dict[str, list[dict]], plan: dict, cursor: str
-) -> list[dict]:
-    """Anything this run listed but did not read; say so, don't hide it."""
-    warnings = [
+def feed_warnings(listing: dict[str, list[dict]], cursor: str) -> list[dict]:
+    """A feed whose last page still has more can't be carried over, because the
+    issues it didn't list are unknown; say so, don't hide it."""
+    return [
         truncation_item(
             f"{feed} feed",
             cursor,
@@ -351,25 +355,62 @@ def unread_warnings(
         for feed, pages in listing.items()
         if pages[-1].get("hasNextPage")
     ]
-    if plan["skipped"]:
-        warnings.append(
+
+
+def comments_unread(issue: dict) -> bool:
+    """True when pages were left whose comments could still be after the issue's
+    cursor. list_comments is newest first, so pages left hold older comments,
+    which only matter while the last page read still reaches back past it."""
+    last = comment_pages(issue["id"])[-1]
+    if not last.get("hasNextPage"):
+        return False
+    oldest = min((parse_time(c["createdAt"]) for c in last["comments"]), default=None)
+    return oldest is None or oldest > parse_time(issue["after"])
+
+
+def carry_over(previous: dict, plan: dict) -> tuple[dict, list[dict]]:
+    """The unread issues to carry to the next run, and the ones that have stayed
+    unread long enough to report. Each keeps the cursor it was first skipped
+    under, so the cursor moving on never loses its comments."""
+    carried: dict[str, dict] = {}
+    overdue: list[dict] = []
+    unread = [(issue, "cap") for issue in plan["skipped"]] + [
+        (issue, "pages") for issue in plan["fetch"] if comments_unread(issue)
+    ]
+    for issue, why in unread:
+        runs = previous.get(issue["id"], {}).get("runs", 0) + 1
+        entry = {"url": issue["url"], "after": issue["after"], "runs": runs}
+        if runs >= UNREAD_REPORT_AFTER_RUNS:
+            overdue.append({**entry, "id": issue["id"], "why": why})
+        else:
+            carried[issue["id"]] = entry
+    return carried, overdue
+
+
+def overdue_items(overdue: list[dict], cursor: str) -> list[dict]:
+    items = []
+    capped = [issue["id"] for issue in overdue if issue["why"] == "cap"]
+    if capped:
+        items.append(
             truncation_item(
                 "fetch cap",
                 cursor,
-                f"{len(plan['skipped'])} updated issue(s) were not read (cap {max_fetch()}): "
-                + ", ".join(plan["skipped"]),
+                f"{len(capped)} updated issue(s) were still not read after "
+                f"{UNREAD_REPORT_AFTER_RUNS} runs (cap {max_fetch()}), so they are dropped: "
+                + ", ".join(capped),
             )
         )
-    for issue in plan["fetch"]:
-        if comment_pages(issue["id"])[-1].get("hasNextPage"):
-            warnings.append(
+    for issue in overdue:
+        if issue["why"] == "pages":
+            items.append(
                 truncation_item(
                     f"{issue['id']} comments",
                     cursor,
-                    f"{issue['id']} had more comments that were not read.",
+                    f"{issue['id']} had more comments that were not read after "
+                    f"{UNREAD_REPORT_AFTER_RUNS} runs, so it is dropped.",
                 )
             )
-    return warnings
+    return items
 
 
 # ---- GitHub ----------------------------------------------------------------
@@ -586,10 +627,24 @@ def command_ingest(feed: str, raw: str) -> str:
 
 
 def command_plan() -> str:
-    candidates = issues_to_read(read_listing(), load_state()["cursor"])
-    fetch, skipped = candidates[: max_fetch()], candidates[max_fetch() :]
-    plan = {"fetch": fetch, "skipped": [issue["id"] for issue in skipped]}
-    PLAN_FILE.write_text(json.dumps(plan))
+    state = load_state()
+    cursor = state["cursor"]
+    # Issues carried over from earlier runs go first, the longest-waiting first,
+    # each with the cursor it was skipped under; then this run's new issues.
+    queue = [
+        {"id": ident, "url": entry["url"], "after": entry["after"]}
+        for ident, entry in sorted(
+            state.get("unread", {}).items(), key=lambda item: item[1]["after"]
+        )
+    ]
+    queued = {issue["id"] for issue in queue}
+    queue += [
+        {**issue, "after": cursor}
+        for issue in issues_to_read(read_listing(), cursor)
+        if issue["id"] not in queued
+    ]
+    fetch, skipped = queue[: max_fetch()], queue[max_fetch() :]
+    PLAN_FILE.write_text(json.dumps({"fetch": fetch, "skipped": skipped}))
     if not fetch:
         return "NOTHING_TO_FETCH"
     limit = comments_limit(run_start())
@@ -638,10 +693,12 @@ def sweep() -> str:
     health, health_reported = new_health_items(
         health_problems(), state["health_reported"]
     )
+    unread, overdue = carry_over(state.get("unread", {}), plan)
     found = (
-        linear_items(plan, cursor, river_id())
+        linear_items(plan, river_id())
         + github
-        + unread_warnings(listing, plan, cursor)
+        + feed_warnings(listing, cursor)
+        + overdue_items(overdue, cursor)
     )
     found = [item for item in found if item["key"] not in state["seen"]]
 
@@ -661,6 +718,7 @@ def sweep() -> str:
         notify_failure or state.get("failure_mailed", False)
     )
     state["health_reported"] = health_reported
+    state["unread"] = unread
     for item in found:
         state["seen"][item["key"]] = item["created_at"]
     horizon = format_time(now() - SEEN_RETENTION)
