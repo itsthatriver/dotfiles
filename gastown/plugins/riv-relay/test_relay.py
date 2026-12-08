@@ -718,6 +718,7 @@ class CarryOver(RelayTest):
         )
 
     def known(self, *numbers):
+        self.cap(99)
         self.baseline(
             *[
                 issue(ident=f"RIV-{n}", updated_at="2099-01-01T00:00:00.000Z")
@@ -795,6 +796,7 @@ class CarryOver(RelayTest):
         with self.assertRaises(self.relay.RelayError):
             self.run_once(*everything)
         (self.gt_home / "FAIL").unlink()
+        (self.gt_home / "calls.jsonl").unlink()
         self.run_once(*everything)
         self.assertEqual(len([s for s in self.subjects() if "still unread" in s]), 1)
 
