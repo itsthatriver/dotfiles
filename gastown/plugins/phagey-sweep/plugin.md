@@ -131,8 +131,9 @@ One mail to `monorepo/crew/phagey`, subject `phagey-sweep: N items`. For each
 item the body gives the source, the issue or PR, a URL, the author and the first
 300 characters. Sources:
 
-- **Linear PLT:** River's comments on team PLT.
-- **Linear phagey::** River's comments anywhere else that contain `phagey:`.
+- **Linear PLT:** River's comments on team PLT that start with `phagey:` or an
+  @crew mention.
+- **Linear phagey::** River's comments anywhere else that start with `phagey:`.
   Comments on team RIV are left to `riv-relay`.
 - **GitHub:** every line `~/.local/share/phagey-tools/gh-phagey-mentions.sh`
   prints for the cursor window.
@@ -142,12 +143,12 @@ item the body gives the source, the issue or PR, a URL, the author and the first
   `~/.local/share/phagey-tools/check-delegates.sh` flags.
 
 River's email is read at run time from `git -C ~/dotfiles config user.email`
-(or `PHAGEY_SWEEP_RIVER_EMAIL`). Comments signed `Δ Delta` are agent posts and
-are skipped, because agents post under River's account.
-
-**Known gap:** agents stopped signing posts on 2026-12-01 (direction from the CEO, no replacement
-marker), so only older agent posts carry `Δ Delta`. Newer agent posts look like River's to this
-script until another agent-post signal replaces it. Keep the deacon paused until then.
+(or `PHAGEY_SWEEP_RIVER_EMAIL`). Agents post under River's account with no
+signature (retired 2026-12-01), so authorship can't tell them apart. Per River's
+RIV-199 Q11 decision, a comment counts only when it starts with `phagey:` or an
+@-mention of a known crew agent (`@phagey`, `@gigi`); leading whitespace and
+case don't matter. Her plain comments don't wake phagey. Comments signed
+`Δ Delta` are older agent posts and are skipped too.
 
 A health problem is mailed when it first appears and again after 6 hours if it
 persists, so a stuck problem doesn't mail every 30 minutes. A comment or mention

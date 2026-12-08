@@ -46,7 +46,7 @@ GARBLED = "garbled"
 
 def comment(
     comment_id="c1",
-    body="Please look at this",
+    body="phagey: please look at this",
     email=RIVER,
     issue="PLT-7",
     created_at="2026-11-23T10:00:00.000Z",
@@ -202,10 +202,41 @@ class SweepTest(unittest.TestCase):
 class LinearFiltering(SweepTest):
     def test_keeps_rivers_comment_on_plt(self):
         self.deliver_for_real()
-        self.sweep_once(plt=[comment(body="Can you chase this?")])
+        self.sweep_once(plt=[comment(body="phagey: can you chase this?")])
         self.assertEqual(self.subject(), "phagey-sweep: 1 items")
         self.assertIn("PLT-7", self.digest())
-        self.assertIn("Can you chase this?", self.digest())
+        self.assertIn("phagey: can you chase this?", self.digest())
+
+    def test_keeps_a_plt_comment_that_starts_with_a_crew_mention(self):
+        self.deliver_for_real()
+        self.sweep_once(
+            plt=[comment("c1", "@gigi chase this"), comment("c2", "@phagey too")]
+        )
+        self.assertEqual(self.subject(), "phagey-sweep: 2 items")
+
+    def test_drops_a_plain_plt_comment(self):
+        # Agents post as River, unsigned; only a prefix marks River talking to one.
+        self.deliver_for_real()
+        self.sweep_once(plt=[comment(body="Can you chase this?")])
+        self.assertEqual(self.mails(), [])
+
+    def test_drops_a_plt_comment_whose_prefix_comes_later(self):
+        self.deliver_for_real()
+        self.sweep_once(
+            plt=[
+                comment("c1", "Done, cc @gigi"),
+                comment("c2", "Notes for phagey: later"),
+                comment("c3", "@marsha take this"),
+            ]
+        )
+        self.assertEqual(self.mails(), [])
+
+    def test_prefix_ignores_leading_whitespace_and_case(self):
+        self.deliver_for_real()
+        self.sweep_once(
+            plt=[comment("c1", "  \n PHAGEY: go"), comment("c2", "\t@Gigi go")]
+        )
+        self.assertEqual(self.subject(), "phagey-sweep: 2 items")
 
     def test_drops_other_peoples_comments(self):
         self.deliver_for_real()
@@ -238,6 +269,13 @@ class LinearFiltering(SweepTest):
         self.sweep_once(handle=[comment("c9", "just a note", issue="TOO-5")])
         self.assertEqual(self.mails(), [])
 
+    def test_handle_feed_drops_comments_where_the_handle_comes_later(self):
+        self.deliver_for_real()
+        self.sweep_once(
+            handle=[comment("c9", "Notes for phagey: later", issue="TOO-5")]
+        )
+        self.assertEqual(self.mails(), [])
+
     def test_handle_match_ignores_case(self):
         self.deliver_for_real()
         self.sweep_once(handle=[comment("c9", "Phagey: hi", issue="TOO-5")])
@@ -247,7 +285,7 @@ class LinearFiltering(SweepTest):
         # riv-relay already carries RIV; a "phagey:" there must not mail twice.
         self.deliver_for_real()
         self.sweep_once(
-            plt=[comment("c1", "on RIV", issue="RIV-130")],
+            plt=[comment("c1", "phagey: on RIV", issue="RIV-130")],
             handle=[comment("c2", "phagey: do both", issue="RIV-130")],
         )
         self.assertEqual(self.mails(), [])
@@ -260,14 +298,14 @@ class LinearFiltering(SweepTest):
 
     def test_digest_carries_source_issue_url_author_and_300_characters(self):
         self.deliver_for_real()
-        self.sweep_once(plt=[comment(body="x" * 500)])
+        self.sweep_once(plt=[comment(body="phagey: " + "x" * 500)])
         digest = self.digest()
         self.assertIn("Linear PLT", digest)
         self.assertIn("PLT-7", digest)
         self.assertIn("https://linear.example.test/issue/PLT-7#comment-c1", digest)
         self.assertIn("Author: River", digest)
-        self.assertIn("x" * 300, digest)
-        self.assertNotIn("x" * 301, digest)
+        self.assertIn("phagey: " + "x" * 292, digest)
+        self.assertNotIn("x" * 293, digest)
 
     def test_unexpected_user_shape_is_dropped_not_crashed(self):
         self.deliver_for_real()
@@ -478,12 +516,12 @@ class Cursor(SweepTest):
 
 class DeliveryGate(SweepTest):
     def test_without_deliver_nothing_is_sent_and_the_digest_is_logged(self):
-        self.sweep_once(plt=[comment(body="Please look")])
+        self.sweep_once(plt=[comment(body="phagey: please look")])
         self.assertEqual(self.mails(), [])
         log = self.dry_run_log()
         self.assertIn("WOULD SEND to monorepo/crew/phagey", log)
         self.assertIn("Subject: phagey-sweep: 1 items", log)
-        self.assertIn("Please look", log)
+        self.assertIn("phagey: please look", log)
 
     def test_dry_run_still_advances_state(self):
         self.sweep_once(plt=[comment()])
