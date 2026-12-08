@@ -66,6 +66,20 @@ def comment(
     }
 
 
+def first_line(answer):
+    return answer.splitlines()[0]
+
+
+def reads(answer):
+    """The read lines after begin's CURSOR or plan's FETCH, keyed like
+    ("LIST", "plt") or ("COMMENTS", "PLT-7")."""
+    found = {}
+    for line in answer.splitlines()[1:]:
+        kind, name, inputs = line.split(" ", 2)
+        found[(kind, name)] = json.loads(inputs)
+    return found
+
+
 def listed(ident, updated_at="2026-11-23T10:10:00.000Z"):
     """An issue as Linear.list_issues returns it with fields id, updatedAt, url."""
     return {
@@ -197,8 +211,10 @@ class SweepTest(unittest.TestCase):
             for item in comments:
                 on_issue.setdefault(item["issue"], {})[item["id"]] = item
             idents = dict.fromkeys(item["issue"] for item in comments)
-            self.list_feed(feed, *[listed(ident) for ident in idents])
-        for ident in self.sweep.command_plan().split()[1:]:
+            # Each issue was updated just now, inside the run's window.
+            just_now = self.sweep.format_time(self.sweep.now())
+            self.list_feed(feed, *[listed(ident, just_now) for ident in idents])
+        for ident in first_line(self.sweep.command_plan()).split()[1:]:
             self.read_comments(ident, *on_issue.get(ident, {}).values())
         return self.sweep.command_run()
 
@@ -328,7 +344,9 @@ class LinearFiltering(SweepTest):
         self.list_feed("plt", listed("PLT-7"))
         self.list_feed("assigned", listed("PLT-7"), listed("PLT-8"), listed("TOO-5"))
         self.list_feed("created", listed("TOO-5"), listed("RIV-3"), listed("ML-3"))
-        self.assertEqual(self.sweep.command_plan(), "FETCH PLT-7 TOO-5 ML-3")
+        self.assertEqual(
+            first_line(self.sweep.command_plan()), "FETCH PLT-7 TOO-5 ML-3"
+        )
 
     def test_handle_feed_drops_comments_without_the_handle(self):
         self.deliver_for_real()
@@ -526,13 +544,17 @@ class Health(SweepTest):
 
 class Cursor(SweepTest):
     def test_first_run_looks_back_a_day(self):
-        self.assertEqual(self.sweep.command_begin(), "CURSOR 2026-11-22T10:30:00.000Z")
+        self.assertEqual(
+            first_line(self.sweep.command_begin()), "CURSOR 2026-11-22T10:30:00.000Z"
+        )
 
     def test_cursor_advances_to_run_start_minus_overlap(self):
         self.deliver_for_real()
         self.sweep_once()
         self.assertEqual(self.state()["cursor"], "2026-11-23T10:25:00.000Z")
-        self.assertEqual(self.sweep.command_begin(), "CURSOR 2026-11-23T10:25:00.000Z")
+        self.assertEqual(
+            first_line(self.sweep.command_begin()), "CURSOR 2026-11-23T10:25:00.000Z"
+        )
 
     def test_cursor_never_moves_backwards(self):
         self.deliver_for_real()
@@ -659,7 +681,7 @@ class Robustness(SweepTest):
         ):
             raw = json.dumps({"result": json.dumps(issues_page(*issues))})
             self.sweep.command_ingest(feed, raw)
-        self.assertEqual(self.sweep.command_plan(), "FETCH PLT-7")
+        self.assertEqual(first_line(self.sweep.command_plan()), "FETCH PLT-7")
         raw = json.dumps({"result": json.dumps(comments_page(comment()))})
         self.sweep.command_comments("PLT-7", raw)
         self.sweep.command_run()
@@ -670,7 +692,7 @@ class Robustness(SweepTest):
         self.deliver_for_real()
         self.sweep.command_begin()
         self.list_every_feed(listed("PLT-7"), listed("PLT-8"))
-        self.assertEqual(self.sweep.command_plan(), "FETCH PLT-7")
+        self.assertEqual(first_line(self.sweep.command_plan()), "FETCH PLT-7")
         self.read_comments("PLT-7")
         self.sweep.command_run()
         self.assertIn("not read", self.digest())
@@ -730,7 +752,7 @@ class Robustness(SweepTest):
         self.list_feed("plt", listed("PLT-8"))
         self.list_feed("assigned")
         self.list_feed("created")
-        self.assertEqual(self.sweep.command_plan(), "FETCH PLT-7 PLT-8")
+        self.assertEqual(first_line(self.sweep.command_plan()), "FETCH PLT-7 PLT-8")
         self.read_comments("PLT-7", comment("c1"), has_next_page=True)
         self.read_comments("PLT-7", comment("c2"))
         self.read_comments("PLT-8", comment("c3", issue="PLT-8"))
@@ -816,6 +838,76 @@ class Robustness(SweepTest):
             sys.stdin = sys.__stdin__
         self.assertEqual(code, 1)
         self.assertEqual(self.state()["consecutive_failures"], 1)
+
+
+class FreshReads(SweepTest):
+    """The gateway caches reads with byte-identical arguments, and the cursor
+    holds still while reads fail, so every read varies an argument per run
+    without changing which issues and comments count."""
+
+    START = "2026-11-23T10:30:00.000Z"
+    MINUTE_LATER = "2026-11-23T10:31:00.000Z"
+    CURSOR = "2026-11-22T10:30:00.000Z"
+
+    def begin_at(self, stamp):
+        self.set_clock(stamp)
+        return self.sweep.command_begin()
+
+    def plan_at(self, stamp, *plt_issues):
+        self.begin_at(stamp)
+        self.list_every_feed(*plt_issues)
+        answer = self.sweep.command_plan()
+        self.sweep.command_fail("test: end the run here")
+        return answer
+
+    def test_each_listing_differs_a_minute_apart_while_the_cursor_holds(self):
+        first = reads(self.begin_at(self.START))
+        self.sweep.command_fail("plt read: boom")
+        second = reads(self.begin_at(self.MINUTE_LATER))
+        self.assertEqual(
+            set(first), {("LIST", "plt"), ("LIST", "assigned"), ("LIST", "created")}
+        )
+        for key in first:
+            self.assertNotEqual(first[key], second[key], key)
+
+    def test_listings_reach_back_to_or_before_the_cursor(self):
+        for stamp in (self.START, self.MINUTE_LATER, "2026-11-23T23:59:00.000Z"):
+            for inputs in reads(self.begin_at(stamp)).values():
+                self.assertLessEqual(inputs["updatedAt"], self.CURSOR)
+            self.sweep.command_fail("test: end the run here")
+
+    def test_listing_inputs_name_each_feed(self):
+        listings = reads(self.begin_at(self.START))
+        self.assertEqual(listings[("LIST", "plt")]["team"], "PLT")
+        self.assertEqual(listings[("LIST", "assigned")]["assignee"], RIVER)
+        self.assertEqual(listings[("LIST", "created")]["creator"], RIVER)
+        for inputs in listings.values():
+            self.assertEqual(inputs["fields"], ["id", "updatedAt", "url"])
+            self.assertEqual(inputs["limit"], 50)
+
+    def test_comment_reads_differ_a_minute_apart(self):
+        first = reads(self.plan_at(self.START, listed("PLT-7")))
+        second = reads(self.plan_at(self.MINUTE_LATER, listed("PLT-7")))
+        self.assertEqual(set(first), {("COMMENTS", "PLT-7")})
+        self.assertEqual(first[("COMMENTS", "PLT-7")]["issueId"], "PLT-7")
+        self.assertNotEqual(first, second)
+
+    def test_the_comment_limit_stays_between_90_and_100(self):
+        limits = {
+            reads(self.plan_at(f"2026-11-23T10:{minute:02d}:00.000Z", listed("PLT-7")))[
+                ("COMMENTS", "PLT-7")
+            ]["limit"]
+            for minute in range(30, 60)
+        }
+        self.assertEqual(limits, set(range(90, 101)))
+
+    def test_plan_skips_issues_the_earlier_bound_let_in(self):
+        self.begin_at(self.START)
+        self.list_every_feed(
+            listed("PLT-7", "2026-11-22T10:29:00.000Z"),
+            listed("PLT-8", "2026-11-22T10:31:00.000Z"),
+        )
+        self.assertEqual(first_line(self.sweep.command_plan()), "FETCH PLT-8")
 
 
 if __name__ == "__main__":

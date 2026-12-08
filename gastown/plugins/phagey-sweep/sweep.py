@@ -7,12 +7,14 @@ decision: which comments count, what GitHub and the machine say, what has
 already been reported, and who gets mailed.
 
     sweep.py begin             Takes the run lease. Prints BUSY, or
-                               CURSOR <iso> to use as list_issues' updatedAt.
+                               CURSOR <iso> then one LIST <feed> <inputs> line
+                               per feed: the list_issues inputs to use.
     sweep.py ingest <feed>     stdin: one raw Linear.list_issues result. feed is
                                "plt" (team PLT), "assigned" or "created" (issues
                                assigned to or created by River). Once per page.
     sweep.py plan              Prints FETCH <identifier>... (the issues whose
-                               comments to read) or NOTHING_TO_FETCH.
+                               comments to read) then one COMMENTS <identifier>
+                               <inputs> line each, or NOTHING_TO_FETCH.
     sweep.py comments <ident>  stdin: one raw Linear.list_comments result for
                                an issue plan named. Once per page.
     sweep.py run               Filters, checks GitHub and health, then mails
@@ -72,6 +74,11 @@ RIVER_LINEAR_ID = "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"
 # A dog reads each issue's comments with one call per page, so a run reads at
 # most this many issues; the digest says when more were left unread.
 DEFAULT_MAX_FETCH = 15
+# The gateway caches reads with byte-identical arguments (for at least a
+# minute), and the cursor holds still while reads fail, so every read varies an
+# argument by run start. Each listing reaches back a little before the cursor
+# (plan still filters by the true cursor) and list_comments varies its limit.
+LISTING_FIELDS = ["id", "updatedAt", "url"]
 # Handle used in River's requests to phagey; the gh script matches it the same way.
 HANDLE = "phagey:"
 KNOWN_CREW = ("phagey", "gigi")
@@ -161,6 +168,46 @@ def excerpt(text: str) -> str:
 # ---- Linear ----------------------------------------------------------------
 
 
+def gateway_time(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_minute(start: datetime) -> int:
+    return int(start.timestamp()) // 60
+
+
+def comments_limit(start: datetime) -> int:
+    """90 to 100, different for runs a minute apart."""
+    return 100 - run_minute(start) % 11
+
+
+def bound_offset(start: datetime) -> timedelta:
+    """1 second to 24 minutes, different for runs a minute apart."""
+    return timedelta(seconds=1 + run_minute(start) % 1440)
+
+
+def listing_reads(cursor: str, start: datetime) -> list[str]:
+    bound = gateway_time(parse_time(cursor) - bound_offset(start))
+    filters = {
+        "plt": {"team": PLT_TEAM},
+        "assigned": {"assignee": river_id()},
+        "created": {"creator": river_id()},
+    }
+    return [
+        f"LIST {feed} "
+        + json.dumps(
+            {**filters[feed], "updatedAt": bound, "fields": LISTING_FIELDS, "limit": 50}
+        )
+        for feed in FEEDS
+    ]
+
+
+def run_start() -> datetime:
+    if not RUN_LEASE.exists():
+        raise SweepError("no run lease; run begin first")
+    return parse_time(RUN_LEASE.read_text().strip())
+
+
 def river_id() -> str:
     return os.environ.get("PHAGEY_SWEEP_RIVER_ID", RIVER_LINEAR_ID)
 
@@ -241,14 +288,19 @@ def read_listing() -> dict[str, list[dict]]:
     return pages
 
 
-def issues_to_read(listing: dict[str, list[dict]]) -> list[dict]:
-    """Each listed issue once, in feed order, minus teams covered elsewhere."""
+def issues_to_read(listing: dict[str, list[dict]], cursor: str) -> list[dict]:
+    """Each issue updated after the cursor once, in feed order, minus teams
+    covered elsewhere. The listings reach back a little further than the
+    cursor so their arguments vary per run; those extra issues are dropped."""
+    after = parse_time(cursor)
     chosen: dict[str, dict] = {}
     for feed in FEEDS:
         for page in listing[feed]:
             for issue in page["issues"]:
                 team = team_of(issue["id"])
                 if team in RELAYED_TEAMS or (feed != "plt" and team == PLT_TEAM):
+                    continue
+                if parse_time(issue["updatedAt"]) <= after:
                     continue
                 chosen.setdefault(
                     issue["id"], {"id": issue["id"], "url": issue.get("url")}
@@ -515,7 +567,8 @@ def command_begin() -> str:
     # Pages left by a failed run must never stand in for this run's reads.
     shutil.rmtree(PENDING_DIR, ignore_errors=True)
     PENDING_DIR.mkdir()
-    return f"CURSOR {load_state()['cursor']}"
+    cursor = load_state()["cursor"]
+    return "\n".join([f"CURSOR {cursor}", *listing_reads(cursor, run_start())])
 
 
 def command_ingest(feed: str, raw: str) -> str:
@@ -532,13 +585,21 @@ def command_ingest(feed: str, raw: str) -> str:
 
 
 def command_plan() -> str:
-    candidates = issues_to_read(read_listing())
+    candidates = issues_to_read(read_listing(), load_state()["cursor"])
     fetch, skipped = candidates[: max_fetch()], candidates[max_fetch() :]
     plan = {"fetch": fetch, "skipped": [issue["id"] for issue in skipped]}
     PLAN_FILE.write_text(json.dumps(plan))
     if not fetch:
         return "NOTHING_TO_FETCH"
-    return "FETCH " + " ".join(issue["id"] for issue in fetch)
+    limit = comments_limit(run_start())
+    return "\n".join(
+        ["FETCH " + " ".join(issue["id"] for issue in fetch)]
+        + [
+            f"COMMENTS {issue['id']} "
+            + json.dumps({"issueId": issue["id"], "limit": limit})
+            for issue in fetch
+        ]
+    )
 
 
 def command_comments(identifier: str, raw: str) -> str:

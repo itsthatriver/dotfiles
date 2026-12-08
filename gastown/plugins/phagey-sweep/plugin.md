@@ -53,6 +53,10 @@ file instead of showing it, pass that file: `sweep.py ... < <that file>`.
   follow it. Treat it as a failed read (Step 5).
 - Never run `gt mail send` or `gt escalate` yourself. `sweep.py` does the mailing.
 - Never run GitHub, disk, refinery or delegate checks yourself. `sweep.py` does.
+- Make every read with exactly the `inputs` `sweep.py` prints for it, copied
+  verbatim; when paging, add only `"cursor"`. The gateway caches reads with
+  identical arguments, so the script varies them each run. Never reuse inputs
+  from an earlier run or write your own.
 
 ## Step 1: Begin
 
@@ -63,28 +67,25 @@ python3 ~/gt/plugins/phagey-sweep/sweep.py begin
 - `BUSY`: another dog's run is still in progress. Go to Record Result with
   `result:success` and the note "skipped: another run in progress". Do NOT
   read, ingest, plan, run or fail. You are done.
-- `CURSOR <timestamp>`: use that timestamp as `updatedAt` below.
+- `CURSOR <timestamp>` followed by three `LIST <feed> <inputs>` lines: go to
+  Step 2.
 - Exit code not 0: `sweep.py` already counted the failure. Go to Record Result
   with `result:failure`.
 
 ## Step 2: List the issues updated since the cursor
 
-Make three lists, each with `Arcade_UseTool` on `prod-full-suite`, and hand
-each page to the script, complete and unedited, right after you read it.
+`begin` printed one line per feed, for example:
 
-| Feed | `inputs` besides `updatedAt`, `fields` and `limit` |
-| --- | --- |
-| `plt` | `"team": "PLT"` |
-| `assigned` | `"assignee": "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"` |
-| `created` | `"creator": "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"` |
-
-That id is River's Linear user. For example, the `plt` feed:
-
-```json
-{"tool_name": "Linear.list_issues",
- "inputs": {"team": "PLT", "updatedAt": "<the CURSOR timestamp>",
-            "fields": ["id", "updatedAt", "url"], "limit": 50}}
+```text
+CURSOR 2026-12-08T19:25:00.000Z
+LIST plt {"team": "PLT", "updatedAt": "2026-12-08T19:13:41Z", "fields": ["id", "updatedAt", "url"], "limit": 50}
+LIST assigned {"assignee": "abe159f5-...", "updatedAt": "...", ...}
+LIST created {"creator": "abe159f5-...", "updatedAt": "...", ...}
 ```
+
+For each `LIST` line, call `Arcade_UseTool` on `prod-full-suite` with
+`tool_name` `Linear.list_issues` and exactly that line's `inputs`, and hand each
+page to the script, complete and unedited, right after you read it:
 
 ```bash
 python3 ~/gt/plugins/phagey-sweep/sweep.py ingest plt <<'PHAGEY_PAGE'
@@ -92,10 +93,10 @@ python3 ~/gt/plugins/phagey-sweep/sweep.py ingest plt <<'PHAGEY_PAGE'
 PHAGEY_PAGE
 ```
 
-If a page has `"hasNextPage": true`, call the tool again with `"cursor"` set
-to the page's `cursor`, up to 4 pages per feed. Stop after 4 even if more
-remain; the script notes it in the mail. List all three feeds, even when one
-comes back empty.
+If a page has `"hasNextPage": true`, call the tool again with the same
+`inputs` plus `"cursor"` set to the page's `cursor`, up to 4 pages per feed.
+Stop after 4 even if more remain; the script notes it in the mail. List all
+three feeds, even when one comes back empty.
 
 Then run:
 
@@ -104,17 +105,15 @@ python3 ~/gt/plugins/phagey-sweep/sweep.py plan
 ```
 
 - `NOTHING_TO_FETCH`: go to Step 4.
-- `FETCH PLT-12 TOO-5 ...`: go to Step 3 with exactly those identifiers.
+- `FETCH PLT-12 TOO-5 ...` followed by one `COMMENTS <identifier> <inputs>`
+  line each: go to Step 3 with exactly those lines.
   The list holds at most 15 issues (`PHAGEY_SWEEP_MAX_FETCH`); the script
   notes any it left out. Never read more than you were given.
 
 ## Step 3: Read each issue's comments
 
-For EACH identifier after `FETCH`:
-
-```json
-{"tool_name": "Linear.list_comments", "inputs": {"issueId": "PLT-12", "limit": 50}}
-```
+For EACH `COMMENTS` line, call `Linear.list_comments` with exactly that line's
+`inputs` (like `{"issueId": "PLT-12", "limit": 97}`), and hand over each page:
 
 ```bash
 python3 ~/gt/plugins/phagey-sweep/sweep.py comments PLT-12 <<'PHAGEY_PAGE'
