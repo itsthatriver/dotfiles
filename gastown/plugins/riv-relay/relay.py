@@ -12,8 +12,11 @@ what changed, what to relay, who receives it, and what state to keep.
     relay.py check           stdin: one "<identifier> <updated_at>" line per
                              RIV issue. Prints NOTHING_CHANGED, or
                              FETCH <identifier>... for issues to read in full.
-    relay.py relay           Reads pending/<identifier>.json for each fetched
-                             issue, then logs (dry run) or sends the mails.
+    relay.py relay           Reads each fetched issue's snapshot (the
+                             Linear.get_issue result in pending/<identifier>.json
+                             and every Linear.list_comments page in
+                             pending/<identifier>.comments-<n>.json), then logs
+                             (dry run) or sends the mails.
     relay.py fail <reason>   Records a failed run; escalates on the 5th in a row.
 
 Delivery is off until the file DELIVER exists in the runtime directory; until
@@ -144,11 +147,14 @@ def addresses_an_agent(body: str) -> bool:
 
 
 def comment_key(comment: dict) -> str:
-    return (
-        comment.get("edited_at")
-        or comment.get("editedAt")
-        or digest(comment.get("body", ""))
-    )
+    return digest(comment.get("body", ""))
+
+
+def is_legacy_key(key: str) -> bool:
+    """True for a key stored from the old Linear.GetIssue, which keyed an edited
+    comment by its edit time. list_comments has no edit time, so such a key
+    can't be compared with a digest of the body."""
+    return not re.fullmatch(r"[0-9a-f]{64}", key)
 
 
 def label_names(issue: dict) -> list[str]:
@@ -263,7 +269,8 @@ def diff_issue(
         if known == key:
             continue
         silent = (
-            is_agent_post(comment["body"])
+            (known is not None and is_legacy_key(known))
+            or is_agent_post(comment["body"])
             or not addresses_an_agent(comment["body"])
             or (known is None and first_sight and comment["created_at"] <= cursor)
         )
@@ -423,12 +430,62 @@ def check_listing(lines: list[str]) -> str:
     return "NOTHING_CHANGED"
 
 
+def read_result(path: Path) -> dict:
+    """A saved tool result, unwrapped from the gateway's {"result": "<json>"}
+    envelope when the dog kept it."""
+    result = json.loads(path.read_text())
+    if isinstance(result, dict) and isinstance(result.get("result"), str):
+        result = json.loads(result["result"])
+    if not isinstance(result, dict):
+        raise RelayError(f"{path.name} is not a JSON object")
+    return result
+
+
+def comment_pages(ident: str) -> list[Path]:
+    pages = PENDING_DIR.glob(f"{ident}.comments-*.json")
+    return sorted(pages, key=lambda page: int(page.stem.rsplit("-", 1)[1]))
+
+
 def read_snapshot(ident: str) -> dict:
+    """The issue and all its comments, in the shape the rest of relay.py uses."""
     snapshot = PENDING_DIR / f"{ident}.json"
     if not snapshot.exists():
         raise RelayError(f"check asked for {ident} but {snapshot} was not written")
-    issue = json.loads(snapshot.read_text())
-    return issue.get("issue", issue)
+    pages = comment_pages(ident)
+    if not pages:
+        raise RelayError(
+            f"check asked for {ident} but no {ident}.comments-<n>.json was written"
+        )
+    comments = []
+    for page in pages:
+        result = read_result(page)
+        if not isinstance(result.get("comments"), list):
+            raise RelayError(f"{page.name} has no comments list")
+        comments += result["comments"]
+    if result.get("hasNextPage"):
+        raise RelayError(f"{pages[-1].name} says more comments remain unread")
+    found = read_result(snapshot)
+    try:
+        return {
+            "identifier": found["id"],
+            "title": found["title"],
+            "url": found["url"],
+            "updated_at": found["updatedAt"],
+            "state": {"name": found.get("status") or "unknown"},
+            "labels": found.get("labels") or [],
+            "description": found.get("description") or "",
+            "comments": [
+                {
+                    "id": comment["id"],
+                    "body": comment.get("body") or "",
+                    "created_at": comment["createdAt"],
+                    "parent_id": comment.get("parentId"),
+                }
+                for comment in comments
+            ],
+        }
+    except KeyError as missing:
+        raise RelayError(f"{ident} snapshot has no {missing} field") from None
 
 
 def command_relay() -> str:
@@ -471,6 +528,8 @@ def command_relay() -> str:
             issues[ident] = record
             save_state(state)
             (PENDING_DIR / f"{ident}.json").unlink()
+            for page in comment_pages(ident):
+                page.unlink()
         # A deferred issue is read in a later run against this same cursor, so a
         # new issue's recent comments aren't mistaken for history.
         if not deferred:
