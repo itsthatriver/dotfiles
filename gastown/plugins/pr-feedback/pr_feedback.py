@@ -48,6 +48,7 @@ GT = os.environ.get("PR_FEEDBACK_GT", "gt")
 RIVER = "itsthatriver"
 DEFAULT_REPOS = {"ArcadeAI/monorepo": "monorepo/crew/gigi"}
 ESCALATE_TO = "monorepo/crew/phagey"
+HANDED_OFF_LABEL = "handed-off"
 ESCALATE_AFTER = timedelta(hours=4)
 ESCALATE_AFTER_FAILURES = 5
 EXCERPT_LENGTH = 120
@@ -107,7 +108,12 @@ def is_dry_run() -> bool:
 def load_state() -> dict:
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text())
-    return {"consecutive_failures": 0, "failure_escalated": False, "prs": {}}
+    return {
+        "consecutive_failures": 0,
+        "failure_escalated": False,
+        "handed_off": [],
+        "prs": {},
+    }
 
 
 def save_state(state: dict) -> None:
@@ -150,7 +156,7 @@ def list_prs(repo: str) -> list[dict]:
     output = run(
         GH,
         ["pr", "list", "-R", repo, "--author", RIVER, "--state", "open"]
-        + ["--limit", "200", "--json", "number,title,url"],
+        + ["--limit", "200", "--json", "number,title,url,labels,assignees"],
     )
     return json.loads(output or "[]")
 
@@ -323,6 +329,36 @@ def escalation_mail(entries: list[tuple[dict, dict]], moment: datetime) -> dict:
     }
 
 
+def takeover_mail(to: str, handed: list[dict]) -> dict:
+    lines = [
+        "These PRs of River's now carry the handed-off label. They belong to someone",
+        "else, and River's agents stop managing them: no pushes, replies, status or",
+        "READY posts, merge requests or feedback alerts here. For each one, post this",
+        "line once on the PR (naming who it went to), push any unpushed work to a",
+        "separate branch (never the PR branch) and name it there, and close the bead",
+        "with 'handed to <name>':",
+        "",
+        "  Handed to <name>; River's agents will no longer push, reply or post here.",
+        "  Remove the handed-off label to hand it back.",
+        "",
+    ]
+    for pr in handed:
+        who = ", ".join(f"@{login}" for login in pr["assignees"])
+        lines += [
+            f"{pr['key']} {pr['title']}",
+            f"  {pr['url']}",
+            f"  assigned to {who}"
+            if who
+            else "  no assignee; name who it went to from the PR",
+            "",
+        ]
+    return {
+        "to": to,
+        "subject": f"pr-feedback: {len(handed)} PR(s) handed-off, stop managing them",
+        "body": "\n".join(lines).rstrip(),
+    }
+
+
 def send_mail(mail: dict, moment: datetime) -> None:
     run(
         GT, ["mail", "send", mail["to"], "-s", mail["subject"], "--stdin"], mail["body"]
@@ -366,9 +402,13 @@ def escalate(reason: str) -> None:
 # ---- The run
 
 
-def read_open_prs(repos: dict[str, str]) -> tuple[list[dict], set[str], list[str]]:
-    """Open PRs with their feedback; the repos and PRs that couldn't be read; the problems."""
+def read_open_prs(
+    repos: dict[str, str],
+) -> tuple[list[dict], list[dict], set[str], list[str]]:
+    """Open PRs with their feedback; the PRs labeled handed-off, which are not read;
+    the repos and PRs that couldn't be read; the problems."""
     prs: list[dict] = []
+    handed: list[dict] = []
     unread: set[str] = set()
     problems: list[str] = []
     for repo, owner in repos.items():
@@ -380,6 +420,17 @@ def read_open_prs(repos: dict[str, str]) -> tuple[list[dict], set[str], list[str
             continue
         for entry in listed:
             key = f"{repo}#{entry['number']}"
+            if HANDED_OFF_LABEL in [label["name"] for label in entry["labels"]]:
+                handed.append(
+                    {
+                        "key": key,
+                        "owner": owner,
+                        "title": entry["title"],
+                        "url": entry["url"],
+                        "assignees": [a["login"] for a in entry["assignees"]],
+                    }
+                )
+                continue
             try:
                 items = find_feedback(fetch_pr(repo, entry["number"]))
             except PrFeedbackError as error:
@@ -387,7 +438,7 @@ def read_open_prs(repos: dict[str, str]) -> tuple[list[dict], set[str], list[str
                 problems.append(f"{key}: {error}")
                 continue
             prs.append({**entry, "key": key, "owner": owner, "items": items})
-    return prs, unread, problems
+    return prs, handed, unread, problems
 
 
 def kept_state(old: dict, prs: list[dict], unread: set[str]) -> dict:
@@ -408,9 +459,33 @@ def kept_state(old: dict, prs: list[dict], unread: set[str]) -> dict:
 def command_run() -> str:
     moment = now()
     state = load_state()
-    prs, unread, problems = read_open_prs(load_repos())
+    prs, handed, unread, problems = read_open_prs(load_repos())
     kept = kept_state(state["prs"], prs, unread)
     mails: list[dict] = []
+
+    # A handed-off PR leaves every list, so kept_state already dropped its items.
+    # Mail its owner once when it gains the label; remember it until it loses it.
+    known = set(state.get("handed_off", []))
+    handed_keys = {pr["key"] for pr in handed}
+    still_handed = {
+        k for k in known if k in handed_keys or k.rsplit("#", 1)[0] in unread
+    }
+    new_by_owner_handed: dict[str, list[dict]] = {}
+    for pr in handed:
+        if pr["key"] not in known:
+            new_by_owner_handed.setdefault(pr["owner"], []).append(pr)
+    for owner, group in new_by_owner_handed.items():
+        mail = takeover_mail(owner, group)
+        mails.append(mail)
+        if is_dry_run():
+            continue
+        try:
+            send_mail(mail, moment)
+        except PrFeedbackError as error:
+            problems.append(f"mail to {owner}: {error}")
+            continue
+        still_handed |= {pr["key"] for pr in group}
+    state["handed_off"] = sorted(still_handed)
 
     new_by_owner: dict[str, list[tuple[dict, dict]]] = {}
     for pr in prs:
@@ -481,20 +556,22 @@ def command_run() -> str:
             f"{len(problems)} problem(s), failure {failures} in a row: "
             + "; ".join(problems)
         )
-    return summary(new_by_owner, overdue)
+    return summary(new_by_owner, overdue, sum(map(len, new_by_owner_handed.values())))
 
 
 def summary(
     new_by_owner: dict[str, list[tuple[dict, dict]]],
     overdue: list[tuple[dict, dict]],
+    newly_handed: int,
 ) -> str:
     sent = sum(len(entries) for entries in new_by_owner.values())
-    if not sent and not overdue:
+    if not (sent or overdue or newly_handed):
         return "pr-feedback: nothing new"
     mode = " (dry run: nothing mailed)" if is_dry_run() else ""
     return (
         f"pr-feedback: {sent} new item(s) mailed to {len(new_by_owner)} owner(s), "
-        f"{len(overdue)} escalated to phagey{mode}"
+        f"{len(overdue)} escalated to phagey, "
+        f"{newly_handed} newly handed-off PR(s){mode}"
     )
 
 

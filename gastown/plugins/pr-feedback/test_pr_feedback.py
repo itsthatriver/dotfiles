@@ -141,11 +141,19 @@ class PrFeedbackTest(unittest.TestCase):
         threads=(),
         reviews=(),
         comments=(),
+        labels=(),
+        assignees=(),
     ):
         """River has an open PR in repo with this feedback on it."""
         url = f"https://github.com/{repo}/pull/{number}"
         self.listings.setdefault(repo, []).append(
-            {"number": number, "title": title, "url": url}
+            {
+                "number": number,
+                "title": title,
+                "url": url,
+                "labels": [{"name": name} for name in labels],
+                "assignees": [{"login": login} for login in assignees],
+            }
         )
         owner, name = repo.split("/")
         pull = {
@@ -494,6 +502,106 @@ class Routing(PrFeedbackTest):
         self.assertEqual(listing[listing.index("--state") + 1], "open")
 
 
+class HandedOff(PrFeedbackTest):
+    """A PR with the handed-off label belongs to someone else; River's agents stop."""
+
+    def test_a_handed_off_pr_gets_no_digest_and_no_escalation(self):
+        self.open_pr(
+            labels=["handed-off"],
+            comments=[comment("c1", "jose", "old ask", at=ago(hours=9))],
+        )
+        self.run_plugin()
+        self.assertEqual(self.mails(PHAGEY), [])
+        self.assertFalse(
+            any("old ask" in mail["body"] for mail in self.mails()),
+            "feedback on a handed-off PR was reported",
+        )
+
+    def test_other_labels_do_not_stop_the_watch(self):
+        self.open_pr(
+            labels=["risk:high", "app:engine"], comments=[comment("c1", "jose")]
+        )
+        self.run_plugin()
+        self.assertEqual(len(self.mails(GIGI)), 1)
+
+    def test_a_newly_handed_off_pr_is_mailed_to_its_owner_once(self):
+        url = self.open_pr(number=7700, labels=["handed-off"], assignees=["wils"])
+        self.run_plugin()
+        [mail] = self.mails(GIGI)
+        self.assertIn("handed-off", mail["subject"])
+        self.assertIn("ArcadeAI/monorepo#7700", mail["body"])
+        self.assertIn(url, mail["body"])
+        self.assertIn("@wils", mail["body"])
+        self.assertIn(
+            "River's agents will no longer push, reply or post here", mail["body"]
+        )
+        self.run_plugin(now=NOW + timedelta(minutes=30))
+        self.assertEqual(len(self.mails(GIGI)), 1)
+
+    def test_a_handed_off_pr_without_an_assignee_asks_the_owner_to_name_who(self):
+        self.open_pr(labels=["handed-off"])
+        self.run_plugin()
+        [mail] = self.mails(GIGI)
+        self.assertIn("no assignee", mail["body"])
+
+    def test_a_pr_that_gains_the_label_is_noticed_and_dropped_from_state(self):
+        self.open_pr(comments=[comment("c1", "jose", at=ago(hours=3, minutes=50))])
+        self.run_plugin()
+        self.assertIn("ArcadeAI/monorepo#7678", self.state()["prs"])
+        self.listings.clear()
+        self.open_pr(
+            labels=["handed-off"],
+            comments=[comment("c1", "jose", at=ago(hours=3, minutes=50))],
+        )
+        self.run_plugin(now=NOW + timedelta(minutes=30))
+        self.assertNotIn("ArcadeAI/monorepo#7678", self.state()["prs"])
+        self.assertEqual(
+            self.mails(PHAGEY), [], "escalated feedback on a handed-off PR"
+        )
+        takeover = [m for m in self.mails(GIGI) if "handed-off" in m["subject"]]
+        self.assertEqual(len(takeover), 1)
+
+    def test_a_pr_handed_back_and_handed_off_again_is_mailed_again(self):
+        self.open_pr(labels=["handed-off"])
+        self.run_plugin()
+        self.listings.clear()
+        self.open_pr()
+        self.run_plugin(now=NOW + timedelta(minutes=30))
+        self.listings.clear()
+        self.open_pr(labels=["handed-off"])
+        self.run_plugin(now=NOW + timedelta(hours=1))
+        self.assertEqual(len(self.mails(GIGI)), 2)
+
+    def test_a_dry_run_mails_and_records_no_takeover(self):
+        (self.home / "DELIVER").unlink()
+        self.open_pr(labels=["handed-off"])
+        self.run_plugin()
+        self.assertEqual(self.mails(), [])
+        self.assertIn("handed-off", (self.home / "dry-run.log").read_text())
+        (self.home / "DELIVER").touch()
+        self.run_plugin(now=NOW + timedelta(minutes=30))
+        self.assertEqual(len(self.mails(GIGI)), 1)
+
+    def test_a_failed_takeover_mail_is_retried_next_run(self):
+        self.open_pr(labels=["handed-off"])
+        (self.gt_home / "FAIL").touch()
+        self.assertEqual(self.run_plugin().returncode, 1)
+        (self.gt_home / "FAIL").unlink()
+        (self.gt_home / "calls.jsonl").unlink()
+        self.run_plugin(now=NOW + timedelta(minutes=30))
+        self.assertEqual(len(self.mails(GIGI)), 1)
+
+    def test_a_repo_that_cannot_be_read_keeps_what_it_knew_about_takeovers(self):
+        self.open_pr(labels=["handed-off"])
+        self.run_plugin()
+        (self.gh_home / "FAIL").touch()
+        self.run_plugin(now=NOW + timedelta(minutes=30))
+        (self.gh_home / "FAIL").unlink()
+        (self.gt_home / "calls.jsonl").unlink()
+        self.run_plugin(now=NOW + timedelta(hours=1))
+        self.assertEqual(self.mails(), [])
+
+
 class DryRun(PrFeedbackTest):
     def test_without_deliver_nothing_is_mailed_and_nothing_is_recorded(self):
         (self.home / "DELIVER").unlink()
@@ -520,7 +628,9 @@ class Failures(PrFeedbackTest):
 
     def test_one_unreadable_pr_does_not_hide_the_others(self):
         self.open_pr(number=1, comments=[comment("c1", "jose", "good one")])
-        self.listings[MONOREPO].append({"number": 2, "title": "broken", "url": "u"})
+        self.listings[MONOREPO].append(
+            {"number": 2, "title": "broken", "url": "u", "labels": [], "assignees": []}
+        )
         (self.gh_home / f"list_{MONOREPO.replace('/', '_')}.json").write_text(
             json.dumps(self.listings[MONOREPO])
         )

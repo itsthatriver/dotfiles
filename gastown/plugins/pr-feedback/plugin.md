@@ -71,6 +71,13 @@ Do not escalate on failure; `pr_feedback.py` owns escalation.
   that owns its PRs. Without that file only `ArcadeAI/monorepo` is watched, owned
   by `monorepo/crew/gigi`. To watch this repo too, add
   `"itsthatriver/dotfiles": "dotfiles/crew/marsha"` (no code change).
+- **Handed-off PRs are skipped.** A PR labeled `handed-off` belongs to someone else
+  and River's agents stop managing it (River, 12-08): no digest, no escalation,
+  and any state or pending escalation for it is dropped. When a PR gains the label
+  since the last run, its owner is mailed once (naming the assignee if there is
+  one) to post the one-line handoff note and close the bead. Removing the label
+  puts the PR back on the watch list, and labeling it again mails again. The
+  first delivered run mails for every PR already labeled.
 - **Feedback** is from a human other than River (bots are excluded: Bot accounts,
   `*[bot]`, and logins starting `cursor`, `github-actions`, `linear`, `vercel`,
   `coderabbit`; bot findings are part of gigi's READY gate). It is either:
