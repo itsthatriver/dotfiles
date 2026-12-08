@@ -57,8 +57,8 @@ TOWN = Path(os.environ.get("RIV_RELAY_TOWN", Path.home() / "gt"))
 # Agents post to Linear as River's user, so authorship can't separate them from
 # River. Until 2026-12-01 every agent post was signed with this marker (Linear
 # stores the leading "~" escaped). Agents stopped signing then, by direction
-# from the CEO, so this only recognizes older posts: newer agent posts look like
-# River's until another signal replaces it.
+# from the CEO, so this only recognizes older posts. AGENT_PREFIX below is what
+# keeps newer agent posts from reading as River's instructions.
 AGENT_SIGNATURE = "Δ Delta"
 KNOWN_CREW = ("phagey", "gigi")
 DEFAULT_RECIPIENT = "monorepo/crew/gigi"
