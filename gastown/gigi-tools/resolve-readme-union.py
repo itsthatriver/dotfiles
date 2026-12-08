@@ -4,7 +4,7 @@
 Order is the PR side's, with main-only rows inserted after their predecessor on main's side; a new row's key
 column is padded to its neighbour. It refuses, writing nothing and exiting non-zero, when both sides have a row
 with the same key but different text (one side's edit would be lost), when there are no table rows, or when the
-conflict has an empty side; it prints both rows. Handles diff3 conflict blocks (the base section is dropped)."""
+conflict has an empty side, when main's side has a non-blank line that is not a table row and not already on the PR side (a note, a heading), or when neither side has a table row; it prints the lines or rows. Handles diff3 conflict blocks (the base section is dropped)."""
 import re
 import sys
 
@@ -25,6 +25,15 @@ def main(path):
     main_side = m.group(2).splitlines()
     if not pr_side or not main_side:
         sys.exit(f"{path}: a side of the conflict is empty; resolve it by hand")
+    if not any(l.startswith('|') for l in pr_side + main_side):
+        sys.exit(f"{path}: the conflict has no table rows; resolve it by hand")
+    pr_lines = {squash(l) for l in pr_side}
+    other = [l for l in main_side if l.strip() and not l.startswith('|') and squash(l) not in pr_lines]
+    if other:
+        print(f"{path}: main's side has non-table lines this resolver would drop; resolve by hand:", file=sys.stderr)
+        for l in other:
+            print(f"  {l[:150]}", file=sys.stderr)
+        sys.exit(1)
     pr_rows = {key(l): l for l in pr_side if l.startswith('|')}
     differing = [(pr_rows[key(l)], l) for l in main_side
                  if l.startswith('|') and key(l) in pr_rows and not set(key(l)) <= set('- ')

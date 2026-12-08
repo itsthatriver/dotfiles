@@ -29,6 +29,11 @@ grep -q '<<<<<<<' "$tmp/c.md" || { echo "FAIL readme-union rewrote the file it r
 conflict '<<<<<<< HEAD' '| `a`  | No | pr a |' '| `p`  | No | only in the PR |' '=======' '| `a`  | No | pr a |' '| `c`  | No | new on main |' '>>>>>>> origin/main'
 expect "readme-union keeps the rows of both sides" 0 python3 "$here/resolve-readme-union.py" "$tmp/c.md"
 for k in '`a`' '`p`' '`c`'; do grep -q "| $k" "$tmp/c.md" || { echo "FAIL readme-union lost row $k"; fails=$((fails+1)); }; done
+conflict '<<<<<<< HEAD' '| `a`  | No | pr a |' '=======' '| `a`  | No | pr a |' '' '> **Note:** a callout main added inside the hunk' '>>>>>>> origin/main'
+expect "readme-union refuses a non-table line on main's side" 1 python3 "$here/resolve-readme-union.py" "$tmp/c.md"
+grep -q '<<<<<<<' "$tmp/c.md" || { echo "FAIL readme-union rewrote the file it refused (note)"; fails=$((fails+1)); }
+conflict '<<<<<<< HEAD' 'prose the PR changed' '=======' 'prose main changed' '>>>>>>> origin/main'
+expect "readme-union refuses a hunk with no table rows" 1 python3 "$here/resolve-readme-union.py" "$tmp/c.md"
 
 # --- a throwaway repo with a real merge, for verify-resolutions.sh and merge-main-pr.sh
 git init -q --bare "$tmp/origin.git"; git clone -q "$tmp/origin.git" "$tmp/work" 2>/dev/null
