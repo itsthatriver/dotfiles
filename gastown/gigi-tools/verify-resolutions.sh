@@ -23,7 +23,8 @@ for f in "$@"; do
   old=$(git diff "$base" "$p1" -- "$f" | norm)
   new=$(git diff "$p2" "$merge" -- "$f" | norm)
   echo "== $f: PR-own lines before=$(printf '%s\n' "$old" | grep -c . || true) after=$(printf '%s\n' "$new" | grep -c . || true)"
-  differences=$(diff <(printf '%s\n' "$old") <(printf '%s\n' "$new") | { grep -E '^[<>]' || true; } | cut -c1-130)
+  # diff exits 1 on a difference; under pipefail that would end the script before it printed anything.
+  differences=$({ diff <(printf '%s\n' "$old") <(printf '%s\n' "$new") || true; } | { grep -E '^[<>]' || true; } | cut -c1-130)
   if [ -n "$differences" ]; then echo "$differences"; status=1; fi
 done
 exit $status

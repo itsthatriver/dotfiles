@@ -45,6 +45,10 @@ git checkout -q pr; git merge -q --no-ff --no-edit main >/dev/null; m=$(git rev-
 expect "verify-resolutions: an intact merge exits 0" 0 "$here/verify-resolutions.sh" "$tmp/work" "$m" f.txt
 git checkout -q -b bad "$m^1"; git merge -q --no-commit --no-ff main >/dev/null; printf 'one\n' > f.txt; git commit -qam "bad merge dropping the PR line"; bad=$(git rev-parse HEAD)
 expect "verify-resolutions: a dropped line exits 1" 1 "$here/verify-resolutions.sh" "$tmp/work" "$bad" f.txt
+printf 'g only\n' > "$tmp/g-dropped" ; git checkout -q -b bad2 "$m^1"; git merge -q --no-commit --no-ff main >/dev/null; printf 'one\n' > f.txt; printf 'main line\nextra\n' > g.txt; git add g.txt; git commit -qam "bad merge dropping the PR line and adding to g"; bad2=$(git rev-parse HEAD)
+"$here/verify-resolutions.sh" "$tmp/work" "$bad2" f.txt g.txt >"$tmp/vout" 2>&1; vrc=$?
+if [ "$vrc" = 1 ] && grep -q '^< +pr line' "$tmp/vout" && grep -q '^== g.txt' "$tmp/vout"; then echo "ok   verify-resolutions: prints the lost line and still reports the next file"
+else echo "FAIL verify-resolutions output (exit $vrc)"; sed 's/^/     /' "$tmp/vout" | head -8; fails=$((fails+1)); fi
 expect "verify-resolutions: a typo'd file exits 2" 2 "$here/verify-resolutions.sh" "$tmp/work" "$m" no-such-file.txt
 expect "verify-resolutions: a non-merge commit exits 2" 2 "$here/verify-resolutions.sh" "$tmp/work" "$m^1" f.txt
 
