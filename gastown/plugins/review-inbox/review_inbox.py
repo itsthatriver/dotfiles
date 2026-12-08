@@ -22,6 +22,8 @@ dog makes the Linear calls this script prints and saves their results.
 A plan still on disk at check time means a run printed its calls and died
 before apply or fail, so its creates may already exist in Linear. Those PRs
 are held, not filed again, and RECONCILER is mailed once to adopt or retry.
+A create whose result carries an id that isn't a RIV identifier is held the same
+way: the issue may exist, so it is never filed again without a human's adopt or retry.
 
 Delivery is off until the file DELIVER exists in the runtime directory; until
 then check appends every Linear call and mail it would make to dry-run.log,
@@ -118,6 +120,14 @@ HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 
 class ReviewInboxError(Exception):
     pass
+
+
+class UnrecognizedCreate(ReviewInboxError):
+    """save_issue returned an id that isn't a RIV identifier. The issue may exist."""
+
+    def __init__(self, message: str, returned_id: str):
+        super().__init__(message)
+        self.returned_id = returned_id
 
 
 def now() -> str:
@@ -488,6 +498,37 @@ def hold_abandoned_creates(state: dict) -> None:
     save_state(state)
 
 
+def hold_unconfirmed_create(state: dict, item: dict, returned_id: str) -> None:
+    """Hold a PR whose create may have worked. Filing it again could duplicate the issue."""
+    record = dict(item["settled"])
+    record.update(
+        unconfirmed_create=True, unconfirmed_id=returned_id, reconcile_mail="pending"
+    )
+    state["prs"][item["key"]] = record
+    save_state(state)
+
+
+def reconcile_body(key: str, record: dict) -> list[str]:
+    if record.get("unconfirmed_id"):
+        reason = [
+            f"A review-inbox create for {key} ({record.get('title', '')}) returned the id",
+            f"{record['unconfirmed_id']!r}, which isn't a RIV identifier, so the issue may exist",
+            "in RIV without being recorded. The PR is held until you:",
+        ]
+    else:
+        reason = [
+            f"A review-inbox run printed the Linear create for {key}",
+            f"({record.get('title', '')}) and died before apply, so the issue",
+            "may exist in RIV without being recorded. The PR is held until you:",
+        ]
+    return [
+        *reason,
+        f"  python3 ~/gt/plugins/review-inbox/review_inbox.py adopt {key} RIV-N",
+        f"  python3 ~/gt/plugins/review-inbox/review_inbox.py retry {key}",
+        "Adopt if the issue exists (close any duplicates); retry if it doesn't.",
+    ]
+
+
 def send_reconcile_mails(state: dict) -> None:
     for key, record in state["prs"].items():
         if record.get("reconcile_mail") != "pending":
@@ -496,16 +537,7 @@ def send_reconcile_mails(state: dict) -> None:
             {
                 "to": RECONCILER,
                 "subject": f"review-inbox: check RIV for an unrecorded issue for {key}",
-                "body": "\n".join(
-                    [
-                        f"A review-inbox run printed the Linear create for {key}",
-                        f"({record.get('title', '')}) and died before apply, so the issue",
-                        "may exist in RIV without being recorded. The PR is held until you:",
-                        f"  python3 ~/gt/plugins/review-inbox/review_inbox.py adopt {key} RIV-N",
-                        f"  python3 ~/gt/plugins/review-inbox/review_inbox.py retry {key}",
-                        "Adopt if the issue exists (close any duplicates); retry if it doesn't.",
-                    ]
-                ),
+                "body": "\n".join(reconcile_body(key, record)),
             }
         )
         record["reconcile_mail"] = "sent"
@@ -524,7 +556,7 @@ def command_adopt(key: str, riv: str) -> str:
         raise ReviewInboxError(f"not a RIV identifier: {riv}")
     state = load_state()
     record = held_record(state, key)
-    for field in ("unconfirmed_create", "reconcile_mail"):
+    for field in ("unconfirmed_create", "unconfirmed_id", "reconcile_mail"):
         record.pop(field, None)
     record["riv"] = riv
     save_state(state)
@@ -638,6 +670,14 @@ def check_result(call: dict, result: dict, riv: str | None) -> None:
     """
     if call["step"] == "create":
         ok = re.match(r"^RIV-\d+$", str(result.get("id", "")))
+        returned_id = result.get("id") or result.get("uuid")
+        if not ok and returned_id:
+            raise UnrecognizedCreate(
+                f"{call['id']} ({call['tool_name']}) created something but returned id "
+                f"{returned_id!r}, not a RIV identifier; the PR is held, not retried: "
+                f"{json.dumps(result)[:300]}",
+                str(returned_id),
+            )
     elif call["step"] == "comment":
         ok = bool(result.get("id"))
     else:
@@ -662,6 +702,9 @@ def apply_event(state: dict, item: dict) -> str | None:
         try:
             result = read_result(saved.read_text())
             check_result(call, result, record.get("riv"))
+        except UnrecognizedCreate as error:
+            hold_unconfirmed_create(state, item, error.returned_id)
+            return str(error)
         except (ValueError, ReviewInboxError) as error:
             return str(error)
         if call["step"] == "create":
@@ -687,6 +730,7 @@ def command_apply(reason: str) -> str:
     release_run()
     problems = [p for p in (apply_event(state, item) for item in plan) if p]
     mails = send_pending_mails(state)
+    send_reconcile_mails(state)
     for leftover in PENDING_DIR.glob("*.json"):
         leftover.unlink()
     done = len(plan) - len(problems)
