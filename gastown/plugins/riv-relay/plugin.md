@@ -34,34 +34,46 @@ nothing. Do not create or remove that file.
 ## Rules
 
 - Read Linear ONLY through the `prod-full-suite` MCP server's `Arcade_UseTool`,
-  and call ONLY `Linear.ListIssues` and `Linear.GetIssue`. Never write to Linear.
+  and call ONLY `Linear.list_issues`, `Linear.get_issue` and
+  `Linear.list_comments`. Never write to Linear.
 - If a tool answers with an authorization link or asks you to sign in, do NOT
   follow it. Treat it as a failed read (Step 5).
 - Never run `gt mail send` or `gt escalate` yourself. `relay.py` does both.
 - If nothing changed, stop after Step 2. No other reads, no summaries.
+- Make every read with exactly the `inputs` `relay.py` prints for it, copied
+  verbatim; when paging, add only `"cursor"`. The gateway caches reads with
+  identical arguments, so the script varies them each run. Never reuse inputs
+  from an earlier run or write your own.
+- Tool results come wrapped as `{"result": "<json>"}`. Save them that way or
+  unwrapped; `relay.py` reads both. If the gateway saves a large result to a
+  file instead of showing it, use that file (`jq` to read it, `cp` to save it).
 
 ## Step 1: List RIV issues
 
-Call `Arcade_UseTool` on `prod-full-suite` with:
-
-```json
-{"tool_name": "Linear.ListIssues", "inputs": {"team": "RIV", "limit": 50}}
+```bash
+python3 ~/gt/plugins/riv-relay/relay.py listing
 ```
 
-If the result has `pagination.has_next_page: true`, call it again with
-`"end_cursor"` set to `pagination.end_cursor` until it is false.
+It prints one line of JSON, the `inputs` for this run's listing, like
+`{"team": "RIV", "updatedAt": "2025-12-08T20:00:00Z", "fields": ["id", "uuid", "updatedAt"], "limit": 50}`.
+Call `Arcade_UseTool` on `prod-full-suite` with `tool_name` `Linear.list_issues`
+and exactly those `inputs`.
+
+If the result has `"hasNextPage": true`, call it again with the same `inputs`
+plus `"cursor"` set to the result's `cursor`, until `hasNextPage` is false.
 
 If any call fails, go to Step 5.
 
 ## Step 2: Ask relay.py what changed
 
-Pass one line per issue: its `identifier`, a space, and its `updated_at`,
-copied exactly. Every issue from Step 1, nothing else.
+Pass one line per issue: its `id` (the identifier, like `RIV-7`), its
+`updatedAt` and its `uuid`, separated by spaces and copied exactly. Every issue
+from Step 1, nothing else.
 
 ```bash
 python3 ~/gt/plugins/riv-relay/relay.py check <<'LISTING'
-RIV-7 2026-10-21T22:04:11.253Z
-RIV-3 2026-10-21T23:37:51.294Z
+RIV-7 2026-10-21T22:04:11.253Z 0e31fccf-0cd2-47af-9dda-7b652f712719
+RIV-3 2026-10-21T23:37:51.294Z 9b08254d-e38f-45df-82c7-b1616d4a0a37
 LISTING
 ```
 
@@ -69,7 +81,8 @@ LISTING
 - `BUSY`: another dog's run is still in progress. Go to Record Result with
   `result:success` and the note "skipped: another run in progress". Do NOT
   fetch, write snapshots, or run `relay`/`fail`. You are done.
-- `FETCH RIV-3 RIV-5 ...`: go to Step 3 with exactly those identifiers.
+- `FETCH RIV-3 RIV-5 ...` followed by `ISSUES`, `ISSUE` and `COMMENTS`
+  lines: go to Step 3 with exactly those identifiers and lines.
   The list holds at most 6 issues (`RIV_RELAY_MAX_FETCH`), oldest change first.
   Fetch only those; any others wait for the next run, and the relay holds its
   cursor until the backlog is drained. Never fetch more than you were given.
@@ -78,26 +91,40 @@ LISTING
 
 ## Step 3: Read each issue that changed
 
-For EACH identifier after `FETCH`, call `Arcade_UseTool` on `prod-full-suite`:
+`check` printed the reads to make, each with its `inputs` as JSON:
 
-```json
-{"tool_name": "Linear.GetIssue",
- "inputs": {"issue_id": "RIV-3", "include_comments": true,
-            "include_attachments": false, "include_children": false,
-            "include_relations": false}}
+```text
+FETCH RIV-3 RIV-5
+ISSUES {"team": "RIV", "updatedAt": "...", "fields": [...], "limit": 50}
+ISSUE RIV-3 {"id": "..."}
+COMMENTS RIV-3 {"issueId": "RIV-3", "limit": 97}
+ISSUE RIV-5 {"id": "..."}
+COMMENTS RIV-5 {"issueId": "RIV-5", "limit": 97}
 ```
 
-Write the tool's JSON result, complete and unedited, to
-`~/gt/.runtime/riv-relay/pending/<identifier>.json`:
+Make each with `Arcade_UseTool` on `prod-full-suite`, using exactly the printed
+`inputs`, and save each result, complete and unedited, under
+`~/gt/.runtime/riv-relay/pending/`:
+
+| Line | `tool_name` | Save to |
+| --- | --- | --- |
+| `ISSUES` | `Linear.list_issues` | `issues-1.json`, `issues-2.json`, ... one per page |
+| `ISSUE <id>` | `Linear.get_issue` | `<id>.json` |
+| `COMMENTS <id>` | `Linear.list_comments` | `<id>.comments-1.json`, `-2.json`, ... one per page |
+
+For `ISSUES` and `COMMENTS`, while a page has `"hasNextPage": true`, call again
+with the same `inputs` plus `"cursor"` set to the page's `cursor`, and save each
+page. For example:
 
 ```bash
-cat > ~/gt/.runtime/riv-relay/pending/RIV-3.json <<'RIV_SNAPSHOT'
-{"issue": {"identifier": "RIV-3", "...": "the whole result, every comment"}}
+cat > ~/gt/.runtime/riv-relay/pending/RIV-3.comments-1.json <<'RIV_SNAPSHOT'
+{"result": "{\"comments\":[...every comment...],\"hasNextPage\":false}"}
 RIV_SNAPSHOT
 ```
 
-Keep every comment, including ones signed `Δ Delta`; the script filters those.
-If `has_more_comments` is true, or any call fails, go to Step 5.
+Save a `COMMENTS` page with no comments too (`"comments":[]`); `relay.py` fails
+a run that is missing one. Keep every comment, including ones signed
+`Δ Delta`; the script filters those. If any call fails, go to Step 5.
 
 ## Step 4: Relay
 

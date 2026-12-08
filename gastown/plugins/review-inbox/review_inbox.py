@@ -56,8 +56,8 @@ SEARCH_QUERY = "user-review-requested:@me"
 TEAM = "RIV"
 TODO_STATE = "Todo"
 DONE_STATE = "Done"
-NEEDS_RIVER_LABEL_ID = "66b00900-266c-4e29-986a-8498b980185b"
-RIVER_EMAIL = "river@arcade.dev"
+NEEDS_RIVER_LABEL = "needs-river"
+RIVER_LINEAR_ID = "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"
 REVIEW_DISPATCHER = "monorepo/crew/gigi"
 RECONCILER = "monorepo/crew/phagey"
 LARGE_PR_LINES = 500
@@ -327,10 +327,10 @@ def calls_for(event: str, record: dict | None, pr: dict | None) -> list[dict]:
             "title": f"Review: #{pr['key'].split('#')[1]} {pr['title']}",
             "description": issue_description(pr),
             "state": TODO_STATE,
-            "labels_to_add": [NEEDS_RIVER_LABEL_ID],
-            "assignee": RIVER_EMAIL,
+            "labels": [NEEDS_RIVER_LABEL],
+            "assignee": RIVER_LINEAR_ID,
         }
-        return [{"step": "create", "tool_name": "Linear.CreateIssue", "inputs": inputs}]
+        return [{"step": "create", "tool_name": "Linear.save_issue", "inputs": inputs}]
     if event == "resume":
         return []
     riv = record["riv"]
@@ -342,17 +342,17 @@ def calls_for(event: str, record: dict | None, pr: dict | None) -> list[dict]:
         head=pr["head"][:7] if pr else "",
     )
     update = (
-        {"issue_id": riv, "state": DONE_STATE}
+        {"id": riv, "state": DONE_STATE}
         if event in DONE_EVENTS
-        else {"issue_id": riv, "labels_to_add": [NEEDS_RIVER_LABEL_ID]}
+        else {"id": riv, "addLabels": [NEEDS_RIVER_LABEL]}
     )
     return [
         {
             "step": "comment",
-            "tool_name": "Linear.AddComment",
-            "inputs": {"issue": riv, "body": text},
+            "tool_name": "Linear.save_comment",
+            "inputs": {"issueId": riv, "body": text},
         },
-        {"step": "update", "tool_name": "Linear.UpdateIssue", "inputs": update},
+        {"step": "update", "tool_name": "Linear.save_issue", "inputs": update},
     ]
 
 
@@ -618,17 +618,30 @@ def finish(state: dict, summary: str, quiet: bool) -> str:
     return "NOTHING_CHANGED" if quiet else summary
 
 
+def read_result(raw: str) -> dict:
+    """The tool's result, unwrapped from the gateway's {"result": "<json>"}
+    envelope when the dog saved it with one."""
+    result = json.loads(raw)
+    if isinstance(result, dict) and isinstance(result.get("result"), str):
+        result = json.loads(result["result"])
+    if not isinstance(result, dict):
+        raise ReviewInboxError(f"result is not a JSON object: {raw.strip()[:300]!r}")
+    return result
+
+
 def check_result(call: dict, result: dict, riv: str | None) -> None:
-    """Raise unless the saved result is the success shape of the call's tool."""
-    issue = result.get("issue") or {}
+    """Raise unless the saved result names the object the call wrote.
+
+    save_issue and save_comment often echo the object as it was before the
+    write, so the state, labels and body in a result prove nothing; only the
+    identifier of the issue (or the new comment's id) is checked.
+    """
     if call["step"] == "create":
-        ok = result.get("created") is True and re.match(
-            r"^RIV-\d+$", issue.get("identifier", "")
-        )
+        ok = re.match(r"^RIV-\d+$", str(result.get("id", "")))
     elif call["step"] == "comment":
-        ok = bool(result.get("id")) and result.get("issue_identifier") == riv
+        ok = bool(result.get("id"))
     else:
-        ok = issue.get("identifier") == riv
+        ok = result.get("id") == riv
     if not ok:
         raise ReviewInboxError(
             f"{call['id']} ({call['tool_name']}) result is not a success: {json.dumps(result)[:300]}"
@@ -647,14 +660,12 @@ def apply_event(state: dict, item: dict) -> str | None:
         if not saved.exists():
             return f"{call['id']} ({call['tool_name']} for {key}) has no saved result"
         try:
-            result = json.loads(saved.read_text())
+            result = read_result(saved.read_text())
             check_result(call, result, record.get("riv"))
         except (ValueError, ReviewInboxError) as error:
             return str(error)
         if call["step"] == "create":
-            record.update(
-                riv=result["issue"]["identifier"], riv_url=result["issue"].get("url")
-            )
+            record.update(riv=result["id"], riv_url=result.get("url"))
         partial["done"] = [*partial["done"], call["step"]]
         record["partial"] = partial
         state["prs"][key] = record

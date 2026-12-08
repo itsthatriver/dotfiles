@@ -12,7 +12,7 @@ labels = ["plugin:phagey-sweep", "category:relay"]
 digest = true
 
 [execution]
-timeout = "6m"
+timeout = "10m"
 notify_on_failure = false
 severity = "medium"
 +++
@@ -34,16 +34,29 @@ writes the mail it would send to `~/gt/.runtime/phagey-sweep/dry-run.log` and
 sends nothing. Do not create or remove that file.
 
 **Not RIV.** `riv-relay` already relays River's comments on team RIV. The
-script drops RIV comments from both feeds; do not add a RIV read.
+script drops RIV issues from every feed; do not add a RIV read.
+
+**Issues only.** Linear has no cross-team "recent comments" read, so the sweep
+lists issues updated since the cursor and reads their comments. Comments on
+Linear projects and documents are not covered.
+
+Tool results come wrapped as `{"result": "<json>"}`. Pass them to `sweep.py`
+that way or unwrapped; it reads both. If the gateway saves a large result to a
+file instead of showing it, pass that file: `sweep.py ... < <that file>`.
 
 ## Rules
 
 - Read Linear ONLY through the `prod-full-suite` MCP server's `Arcade_UseTool`,
-  and call ONLY `Linear.ListRecentComments`. Never write to Linear.
+  and call ONLY `Linear.list_issues` and `Linear.list_comments`. Never write
+  to Linear.
 - If a tool answers with an authorization link or asks you to sign in, do NOT
-  follow it. Treat it as a failed read (Step 4).
+  follow it. Treat it as a failed read (Step 5).
 - Never run `gt mail send` or `gt escalate` yourself. `sweep.py` does the mailing.
 - Never run GitHub, disk, refinery or delegate checks yourself. `sweep.py` does.
+- Make every read with exactly the `inputs` `sweep.py` prints for it, copied
+  verbatim; when paging, add only `"cursor"`. The gateway caches reads with
+  identical arguments, so the script varies them each run. Never reuse inputs
+  from an earlier run or write your own.
 
 ## Step 1: Begin
 
@@ -53,47 +66,65 @@ python3 ~/gt/plugins/phagey-sweep/sweep.py begin
 
 - `BUSY`: another dog's run is still in progress. Go to Record Result with
   `result:success` and the note "skipped: another run in progress". Do NOT
-  read, ingest, run or fail. You are done.
-- `CURSOR <timestamp>`: use that timestamp as `created_after` below.
+  read, ingest, plan, run or fail. You are done.
+- `CURSOR <timestamp>` followed by three `LIST <feed> <inputs>` lines: go to
+  Step 2.
 - Exit code not 0: `sweep.py` already counted the failure. Go to Record Result
   with `result:failure`.
 
-## Step 2: Read team PLT
+## Step 2: List the issues updated since the cursor
 
-Call `Arcade_UseTool` on `prod-full-suite` with:
+`begin` printed one line per feed, for example:
 
-```json
-{"tool_name": "Linear.ListRecentComments",
- "inputs": {"team": "PLT", "created_after": "<the CURSOR timestamp>", "limit": 25}}
+```text
+CURSOR 2026-12-08T19:25:00.000Z
+LIST plt {"team": "PLT", "updatedAt": "2026-12-08T19:13:41Z", "fields": ["id", "updatedAt", "url"], "limit": 50}
+LIST assigned {"assignee": "abe159f5-...", "updatedAt": "...", ...}
+LIST created {"creator": "abe159f5-...", "updatedAt": "...", ...}
 ```
 
-Hand each page to the script, complete and unedited, right after you read it:
+For each `LIST` line, call `Arcade_UseTool` on `prod-full-suite` with
+`tool_name` `Linear.list_issues` and exactly that line's `inputs`, and hand each
+page to the script, complete and unedited, right after you read it:
 
 ```bash
 python3 ~/gt/plugins/phagey-sweep/sweep.py ingest plt <<'PHAGEY_PAGE'
-{"comments": ["...the whole result, every comment..."], "pagination": {"has_next_page": false}}
+{"result": "{\"issues\":[...every issue...],\"hasNextPage\":false}"}
 PHAGEY_PAGE
 ```
 
-If the page has `pagination.has_next_page: true`, call the tool again with
-`"end_cursor"` set to `pagination.end_cursor`, up to 4 pages in all. Stop after
-4 even if more remain; the script notes it in the mail.
+If a page has `"hasNextPage": true`, call the tool again with the same
+`inputs` plus `"cursor"` set to the page's `cursor`, up to 4 pages per feed.
+Stop after 4 even if more remain; the script notes it in the mail. List all
+three feeds, even when one comes back empty.
 
-If a call fails, or `ingest` exits with a code other than 0 (`sweep.py`
-already counted that failure), go to Step 4 for the former or Record Result
-with `result:failure` for the latter.
+Then run:
 
-## Step 3: Read phagey's handle everywhere else
-
-Same tool, no team, so project and document comments are included:
-
-```json
-{"tool_name": "Linear.ListRecentComments",
- "inputs": {"body_contains": "phagey:", "created_after": "<the CURSOR timestamp>", "limit": 25}}
+```bash
+python3 ~/gt/plugins/phagey-sweep/sweep.py plan
 ```
 
-Hand each page over with `sweep.py ingest handle`, exactly as in Step 2, with
-the same paging rule. Then run:
+- `NOTHING_TO_FETCH`: go to Step 4.
+- `FETCH PLT-12 TOO-5 ...` followed by one `COMMENTS <identifier> <inputs>`
+  line each: go to Step 3 with exactly those lines.
+  The list holds at most 15 issues (`PHAGEY_SWEEP_MAX_FETCH`); the script
+  notes any it left out. Never read more than you were given.
+
+## Step 3: Read each issue's comments
+
+For EACH `COMMENTS` line, call `Linear.list_comments` with exactly that line's
+`inputs` (like `{"issueId": "PLT-12", "limit": 97}`), and hand over each page:
+
+```bash
+python3 ~/gt/plugins/phagey-sweep/sweep.py comments PLT-12 <<'PHAGEY_PAGE'
+{"result": "{\"comments\":[...every comment...],\"hasNextPage\":false}"}
+PHAGEY_PAGE
+```
+
+Page the same way, up to 4 pages per issue. Hand over every page, even one
+with no comments.
+
+## Step 4: Run
 
 ```bash
 python3 ~/gt/plugins/phagey-sweep/sweep.py run
@@ -104,9 +135,11 @@ It prints one summary line, e.g. `phagey-sweep: 2 item(s) sent` or
 `result:success` and that line. Otherwise `sweep.py` already counted the
 failure: Record Result with `result:failure` and its error output.
 
-If a Step 3 call fails, go to Step 4.
+If any Linear call in Steps 2 or 3 fails, go to Step 5. If `ingest`, `plan`
+or `comments` exits with a code other than 0, `sweep.py` already counted the
+failure: Record Result with `result:failure` and its error output.
 
-## Step 4: Report a failed read
+## Step 5: Report a failed read
 
 ```bash
 python3 ~/gt/plugins/phagey-sweep/sweep.py fail "<which call failed: its error>"
@@ -131,10 +164,12 @@ One mail to `monorepo/crew/phagey`, subject `phagey-sweep: N items`. For each
 item the body gives the source, the issue or PR, a URL, the author and the first
 300 characters. Sources:
 
-- **Linear PLT:** River's comments on team PLT that start with `phagey:` or an
-  @crew mention.
-- **Linear phagey::** River's comments anywhere else that start with `phagey:`.
-  Comments on team RIV are left to `riv-relay`.
+- **Linear PLT:** River's comments, created since the cursor, on PLT issues
+  updated since the cursor, that start with `phagey:` or an @crew mention.
+- **Linear, other teams:** the same, on issues assigned to or created by River
+  on any team but RIV and PLT. Comments on team RIV are left to `riv-relay`.
+  A `phagey:` comment on an issue River neither owns nor created, or on a
+  Linear project or document, is not found.
 - **GitHub:** every line `~/.local/share/phagey-tools/gh-phagey-mentions.sh`
   prints for the cursor window.
 - **Health:** free space on `/System/Volumes/Data` under 60 GiB
@@ -142,8 +177,8 @@ item the body gives the source, the issue or PR, a URL, the author and the first
   standing rule is that it stays off), and anything
   `~/.local/share/phagey-tools/check-delegates.sh` flags.
 
-River's email is read at run time from `git -C ~/dotfiles config user.email`
-(or `PHAGEY_SWEEP_RIVER_EMAIL`). Agents post under River's account with no
+River is known by her Linear user id (`PHAGEY_SWEEP_RIVER_ID` overrides it);
+comments carry no author email. Agents post under River's account with no
 signature (retired 2026-12-01), so authorship can't tell them apart. Per River's
 RIV-199 Q11 decision, a comment counts only when it starts with `phagey:` or an
 @-mention of a known crew agent (`@phagey`, `@gigi`); leading whitespace and

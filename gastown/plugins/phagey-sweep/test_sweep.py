@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-RIVER = "river@example.test"
+RIVER = "abe159f5-c8a6-47fd-8d84-f9ee12fe4a02"
 SIGNATURE = "\\~ Δ Delta, downstream of River"
 
 FAKE_GT = textwrap.dedent(
@@ -47,26 +47,61 @@ GARBLED = "garbled"
 def comment(
     comment_id="c1",
     body="phagey: please look at this",
-    email=RIVER,
+    author=RIVER,
     issue="PLT-7",
     created_at="2026-11-23T10:00:00.000Z",
 ):
+    """A comment as Linear.list_comments returns it. "issue" is fixture only:
+    it says which issue's comments the comment belongs to."""
     return {
         "id": comment_id,
         "body": body,
-        "created_at": created_at,
-        "issue_identifier": issue,
-        "url": f"https://linear.example.test/issue/{issue}#comment-{comment_id}",
-        "user": {"name": "River", "email": email},
+        "createdAt": created_at,
+        "updatedAt": created_at,
+        "parentId": None,
+        "resolvedAt": None,
+        "author": {"id": author, "name": "River" if author == RIVER else "Evan"},
+        "onBehalfOf": None,
+        "issue": issue,
     }
 
 
-def page(*comments, has_next_page=False):
+def first_line(answer):
+    return answer.splitlines()[0]
+
+
+def reads(answer):
+    """The read lines after begin's CURSOR or plan's FETCH, keyed like
+    ("LIST", "plt") or ("COMMENTS", "PLT-7")."""
+    found = {}
+    for line in answer.splitlines()[1:]:
+        kind, name, inputs = line.split(" ", 2)
+        found[(kind, name)] = json.loads(inputs)
+    return found
+
+
+def listed(ident, updated_at="2026-11-23T10:10:00.000Z"):
+    """An issue as Linear.list_issues returns it with fields id, updatedAt, url."""
     return {
-        "comments": list(comments),
-        "items_returned": len(comments),
-        "pagination": {"has_next_page": has_next_page, "end_cursor": "x"},
+        "id": ident,
+        "updatedAt": updated_at,
+        "url": f"https://linear.example.test/issue/{ident}",
     }
+
+
+def issues_page(*issues, has_next_page=False):
+    result = {"issues": list(issues), "hasNextPage": has_next_page}
+    if has_next_page:
+        result["cursor"] = "next-issues"
+    return result
+
+
+def comments_page(*comments, has_next_page=False):
+    found = [{k: v for k, v in c.items() if k != "issue"} for c in comments]
+    result = {"comments": found, "hasNextPage": has_next_page}
+    if has_next_page:
+        result["cursor"] = "next-comments"
+    return result
 
 
 def mention(number=12, body="phagey: please review", kind="thread"):
@@ -121,7 +156,6 @@ class SweepTest(unittest.TestCase):
             "PHAGEY_SWEEP_TOWN": str(self.town),
             "PHAGEY_SWEEP_GH_SCRIPT": str(self.gh_script),
             "PHAGEY_SWEEP_DELEGATES_SCRIPT": str(self.delegates_script),
-            "PHAGEY_SWEEP_RIVER_EMAIL": RIVER,
             "PHAGEY_SWEEP_DISK_PATH": str(root),
             "PHAGEY_SWEEP_MIN_DISK_GIB": "0",
             "FAKE_GT_HOME": str(self.gt_home),
@@ -137,7 +171,8 @@ class SweepTest(unittest.TestCase):
         sys.path.remove(str(HERE))
         for key in self.env:
             os.environ.pop(key, None)
-        os.environ.pop("PHAGEY_SWEEP_DOTFILES", None)
+        os.environ.pop("PHAGEY_SWEEP_RIVER_ID", None)
+        os.environ.pop("PHAGEY_SWEEP_MAX_FETCH", None)
         self.tmp.cleanup()
 
     @staticmethod
@@ -160,14 +195,41 @@ class SweepTest(unittest.TestCase):
     def set_gh(self, *mentions):
         self.gh_output.write_text("".join(json.dumps(m) + "\n" for m in mentions))
 
-    def sweep_once(self, plt=(), handle=()):
-        """One dog run: begin, ingest each feed's pages, run."""
+    def sweep_once(self, plt=(), handle=(), created=()):
+        """One dog run: begin, list each feed, plan, read the comments of each
+        issue the plan names, run. Each feed lists the issues its comments are on;
+        handle comments are on issues assigned to River."""
         answer = self.sweep.command_begin()
         if answer == "BUSY":
             return answer
-        self.sweep.command_ingest("plt", json.dumps(page(*plt)))
-        self.sweep.command_ingest("handle", json.dumps(page(*handle)))
+        on_issue = {}
+        for feed, comments in (
+            ("plt", plt),
+            ("assigned", handle),
+            ("created", created),
+        ):
+            for item in comments:
+                on_issue.setdefault(item["issue"], {})[item["id"]] = item
+            idents = dict.fromkeys(item["issue"] for item in comments)
+            # Each issue was updated just now, inside the run's window.
+            just_now = self.sweep.format_time(self.sweep.now())
+            self.list_feed(feed, *[listed(ident, just_now) for ident in idents])
+        for ident in first_line(self.sweep.command_plan()).split()[1:]:
+            self.read_comments(ident, *on_issue.get(ident, {}).values())
         return self.sweep.command_run()
+
+    def list_feed(self, feed, *issues, has_next_page=False):
+        page = issues_page(*issues, has_next_page=has_next_page)
+        return self.sweep.command_ingest(feed, json.dumps(page))
+
+    def read_comments(self, ident, *comments, has_next_page=False):
+        page = comments_page(*comments, has_next_page=has_next_page)
+        return self.sweep.command_comments(ident, json.dumps(page))
+
+    def list_every_feed(self, *plt_issues):
+        self.list_feed("plt", *plt_issues)
+        self.list_feed("assigned")
+        self.list_feed("created")
 
     def mails(self):
         return [
@@ -240,13 +302,21 @@ class LinearFiltering(SweepTest):
 
     def test_drops_other_peoples_comments(self):
         self.deliver_for_real()
-        self.sweep_once(plt=[comment(email="evan@example.test")])
+        self.sweep_once(plt=[comment(author="evan-linear-id")])
         self.assertEqual(self.mails(), [])
 
-    def test_email_match_ignores_case(self):
+    def test_river_is_known_by_her_linear_user_id_not_her_name(self):
         self.deliver_for_real()
-        self.sweep_once(plt=[comment(email=RIVER.upper())])
-        self.assertEqual(len(self.mails()), 1)
+        impostor = comment(author="evan-linear-id")
+        impostor["author"]["name"] = "River"
+        self.sweep_once(plt=[impostor])
+        self.assertEqual(self.mails(), [])
+
+    def test_drops_comments_created_before_the_cursor(self):
+        # The issue was updated in the window, but this comment is older.
+        self.deliver_for_real()
+        self.sweep_once(plt=[comment(created_at="2026-11-22T09:00:00.000Z")])
+        self.assertEqual(self.mails(), [])
 
     def test_drops_agent_signed_comments_in_both_escaped_forms(self):
         self.deliver_for_real()
@@ -260,9 +330,23 @@ class LinearFiltering(SweepTest):
 
     def test_handle_feed_keeps_phagey_colon_comments_outside_plt(self):
         self.deliver_for_real()
-        self.sweep_once(handle=[comment("c9", "phagey: check the doc", issue=None)])
-        self.assertIn("phagey: check the doc", self.digest())
-        self.assertIn("project or document comment", self.digest())
+        self.sweep_once(handle=[comment("c9", "phagey: check this", issue="TOO-5")])
+        self.assertIn("phagey: check this", self.digest())
+        self.assertIn("Linear TOO: TOO-5", self.digest())
+
+    def test_issues_river_created_are_read_too(self):
+        self.deliver_for_real()
+        self.sweep_once(created=[comment("c9", "phagey: and this", issue="ML-3")])
+        self.assertIn("phagey: and this", self.digest())
+
+    def test_handle_feeds_leave_plt_to_the_plt_feed(self):
+        self.sweep.command_begin()
+        self.list_feed("plt", listed("PLT-7"))
+        self.list_feed("assigned", listed("PLT-7"), listed("PLT-8"), listed("TOO-5"))
+        self.list_feed("created", listed("TOO-5"), listed("RIV-3"), listed("ML-3"))
+        self.assertEqual(
+            first_line(self.sweep.command_plan()), "FETCH PLT-7 TOO-5 ML-3"
+        )
 
     def test_handle_feed_drops_comments_without_the_handle(self):
         self.deliver_for_real()
@@ -310,33 +394,20 @@ class LinearFiltering(SweepTest):
     def test_unexpected_user_shape_is_dropped_not_crashed(self):
         self.deliver_for_real()
         broken = comment()
-        broken["user"] = None
+        broken["author"] = None
         self.sweep_once(plt=[broken])
         self.assertEqual(self.mails(), [])
 
 
-class RiverEmail(SweepTest):
-    def test_falls_back_to_the_dotfiles_git_email(self):
-        os.environ.pop("PHAGEY_SWEEP_RIVER_EMAIL")
-        repo = self.root / "dotfiles"
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        subprocess.run(
-            ["git", "-C", str(repo), "config", "user.email", "git@example.test"],
-            check=True,
-        )
-        os.environ["PHAGEY_SWEEP_DOTFILES"] = str(repo)
-        self.deliver_for_real()
-        self.sweep_once(plt=[comment(email="git@example.test")])
-        self.assertEqual(len(self.mails()), 1)
+class RiverIdentity(SweepTest):
+    def test_river_is_her_linear_user_id_by_default(self):
+        self.assertEqual(self.sweep.river_id(), RIVER)
 
-    def test_an_unreadable_email_is_a_failure_not_silence(self):
-        os.environ.pop("PHAGEY_SWEEP_RIVER_EMAIL")
-        os.environ["PHAGEY_SWEEP_DOTFILES"] = str(self.root / "no-such-repo")
-        self.sweep.command_begin()
-        self.sweep.command_ingest("plt", json.dumps(page()))
-        self.sweep.command_ingest("handle", json.dumps(page()))
-        with self.assertRaises(self.sweep.SweepError):
-            self.sweep.command_run()
+    def test_the_river_id_can_be_overridden(self):
+        os.environ["PHAGEY_SWEEP_RIVER_ID"] = "someone-else"
+        self.deliver_for_real()
+        self.sweep_once(plt=[comment(author="someone-else")])
+        self.assertEqual(len(self.mails()), 1)
 
 
 class GitHubMentions(SweepTest):
@@ -473,13 +544,17 @@ class Health(SweepTest):
 
 class Cursor(SweepTest):
     def test_first_run_looks_back_a_day(self):
-        self.assertEqual(self.sweep.command_begin(), "CURSOR 2026-11-22T10:30:00.000Z")
+        self.assertEqual(
+            first_line(self.sweep.command_begin()), "CURSOR 2026-11-22T10:30:00.000Z"
+        )
 
     def test_cursor_advances_to_run_start_minus_overlap(self):
         self.deliver_for_real()
         self.sweep_once()
         self.assertEqual(self.state()["cursor"], "2026-11-23T10:25:00.000Z")
-        self.assertEqual(self.sweep.command_begin(), "CURSOR 2026-11-23T10:25:00.000Z")
+        self.assertEqual(
+            first_line(self.sweep.command_begin()), "CURSOR 2026-11-23T10:25:00.000Z"
+        )
 
     def test_cursor_never_moves_backwards(self):
         self.deliver_for_real()
@@ -490,7 +565,8 @@ class Cursor(SweepTest):
 
     def test_overlap_does_not_resend_a_comment_already_mailed(self):
         self.deliver_for_real()
-        again = comment("c1")
+        # Created inside the 5-minute overlap, so the next run reads it again.
+        again = comment("c1", created_at="2026-11-23T10:27:00.000Z")
         self.sweep_once(plt=[again])
         self.set_clock("2026-11-23T11:00:00.000Z")
         self.sweep_once(plt=[again])
@@ -546,7 +622,8 @@ class DeliveryGate(SweepTest):
         )
         self.deliver_for_real()
         self.assertEqual(
-            self.sweep_once(plt=[comment("c2")]), "phagey-sweep: 1 item(s) sent"
+            self.sweep_once(plt=[comment("c2", created_at="2026-11-23T10:28:00.000Z")]),
+            "phagey-sweep: 1 item(s) sent",
         )
         self.assertEqual(self.sweep_once(), "phagey-sweep: nothing to report")
 
@@ -568,17 +645,94 @@ class Robustness(SweepTest):
         self.sweep_once()
         self.assertTrue(self.sweep.command_begin().startswith("CURSOR"))
 
-    def test_run_without_both_feeds_fails_loudly(self):
+    def test_plan_without_every_feed_listed_fails_loudly(self):
         self.sweep.command_begin()
-        self.sweep.command_ingest("plt", json.dumps(page()))
+        self.list_feed("plt")
+        with self.assertRaises(self.sweep.SweepError):
+            self.sweep.command_plan()
+
+    def test_run_without_a_plan_fails_loudly(self):
+        self.sweep.command_begin()
+        self.list_every_feed()
         with self.assertRaises(self.sweep.SweepError):
             self.sweep.command_run()
 
-    def test_an_auth_link_instead_of_comments_is_rejected(self):
+    def test_run_fails_loudly_when_a_planned_issue_was_not_read(self):
+        self.sweep.command_begin()
+        self.list_every_feed(listed("PLT-7"))
+        self.sweep.command_plan()
+        with self.assertRaises(self.sweep.SweepError):
+            self.sweep.command_run()
+
+    def test_comments_for_an_issue_outside_the_plan_are_rejected(self):
+        self.sweep.command_begin()
+        self.list_every_feed(listed("PLT-7"))
+        self.sweep.command_plan()
+        with self.assertRaises(self.sweep.SweepError):
+            self.read_comments("PLT-8", comment(issue="PLT-8"))
+
+    def test_results_in_the_gateway_envelope_are_read(self):
+        self.deliver_for_real()
+        self.sweep.command_begin()
+        for feed, issues in (
+            ("plt", [listed("PLT-7")]),
+            ("assigned", []),
+            ("created", []),
+        ):
+            raw = json.dumps({"result": json.dumps(issues_page(*issues))})
+            self.sweep.command_ingest(feed, raw)
+        self.assertEqual(first_line(self.sweep.command_plan()), "FETCH PLT-7")
+        raw = json.dumps({"result": json.dumps(comments_page(comment()))})
+        self.sweep.command_comments("PLT-7", raw)
+        self.sweep.command_run()
+        self.assertEqual(self.subject(), "phagey-sweep: 1 items")
+
+    def test_issues_past_the_fetch_cap_are_flagged_not_hidden(self):
+        os.environ["PHAGEY_SWEEP_MAX_FETCH"] = "1"
+        self.deliver_for_real()
+        self.sweep.command_begin()
+        self.list_every_feed(listed("PLT-7"), listed("PLT-8"))
+        self.assertEqual(first_line(self.sweep.command_plan()), "FETCH PLT-7")
+        self.read_comments("PLT-7")
+        self.sweep.command_run()
+        self.assertIn("not read", self.digest())
+        self.assertIn("PLT-8", self.digest())
+
+    def test_comments_with_pages_left_unread_are_flagged_not_hidden(self):
+        self.deliver_for_real()
+        self.sweep.command_begin()
+        self.list_every_feed(listed("PLT-7"))
+        self.sweep.command_plan()
+        self.read_comments("PLT-7", comment("c1"), has_next_page=True)
+        self.sweep.command_run()
+        self.assertIn("PLT-7 had more comments that were not read", self.digest())
+
+    def test_a_truncation_is_flagged_on_every_run_it_happens(self):
+        self.deliver_for_real()
+        for clock in ("2026-11-23T10:30:00.000Z", "2026-11-23T11:30:00.000Z"):
+            self.set_clock(clock)
+            self.sweep.command_begin()
+            self.list_feed("plt", has_next_page=True)
+            self.list_feed("assigned")
+            self.list_feed("created")
+            self.sweep.command_plan()
+            self.sweep.command_run()
+        self.assertEqual(len(self.mails()), 2)
+
+    def test_an_auth_link_instead_of_issues_is_rejected(self):
         self.sweep.command_begin()
         with self.assertRaises(self.sweep.SweepError):
             self.sweep.command_ingest(
                 "plt", json.dumps({"authorization_url": "https://example.test/auth"})
+            )
+
+    def test_an_auth_link_instead_of_comments_is_rejected(self):
+        self.sweep.command_begin()
+        self.list_every_feed(listed("PLT-7"))
+        self.sweep.command_plan()
+        with self.assertRaises(self.sweep.SweepError):
+            self.sweep.command_comments(
+                "PLT-7", json.dumps({"authorization_url": "https://example.test/auth"})
             )
 
     def test_non_json_is_rejected(self):
@@ -589,26 +743,30 @@ class Robustness(SweepTest):
     def test_unknown_feed_is_rejected(self):
         self.sweep.command_begin()
         with self.assertRaises(self.sweep.SweepError):
-            self.sweep.command_ingest("rubbish", json.dumps(page()))
+            self.sweep.command_ingest("rubbish", json.dumps(issues_page()))
 
     def test_extra_pages_are_all_read(self):
         self.deliver_for_real()
         self.sweep.command_begin()
-        self.sweep.command_ingest(
-            "plt", json.dumps(page(comment("c1"), has_next_page=True))
-        )
-        self.sweep.command_ingest("plt", json.dumps(page(comment("c2"))))
-        self.sweep.command_ingest("handle", json.dumps(page()))
+        self.list_feed("plt", listed("PLT-7"), has_next_page=True)
+        self.list_feed("plt", listed("PLT-8"))
+        self.list_feed("assigned")
+        self.list_feed("created")
+        self.assertEqual(first_line(self.sweep.command_plan()), "FETCH PLT-7 PLT-8")
+        self.read_comments("PLT-7", comment("c1"), has_next_page=True)
+        self.read_comments("PLT-7", comment("c2"))
+        self.read_comments("PLT-8", comment("c3", issue="PLT-8"))
         self.sweep.command_run()
-        self.assertEqual(self.subject(), "phagey-sweep: 2 items")
+        self.assertEqual(self.subject(), "phagey-sweep: 3 items")
 
     def test_stopping_with_more_pages_available_is_flagged_not_hidden(self):
         self.deliver_for_real()
         self.sweep.command_begin()
-        self.sweep.command_ingest(
-            "plt", json.dumps(page(comment("c1"), has_next_page=True))
-        )
-        self.sweep.command_ingest("handle", json.dumps(page()))
+        self.list_feed("plt", listed("PLT-7"), has_next_page=True)
+        self.list_feed("assigned")
+        self.list_feed("created")
+        self.sweep.command_plan()
+        self.read_comments("PLT-7", comment("c1"))
         self.sweep.command_run()
         self.assertIn("not read", self.digest())
 
@@ -680,6 +838,76 @@ class Robustness(SweepTest):
             sys.stdin = sys.__stdin__
         self.assertEqual(code, 1)
         self.assertEqual(self.state()["consecutive_failures"], 1)
+
+
+class FreshReads(SweepTest):
+    """The gateway caches reads with byte-identical arguments, and the cursor
+    holds still while reads fail, so every read varies an argument per run
+    without changing which issues and comments count."""
+
+    START = "2026-11-23T10:30:00.000Z"
+    MINUTE_LATER = "2026-11-23T10:31:00.000Z"
+    CURSOR = "2026-11-22T10:30:00.000Z"
+
+    def begin_at(self, stamp):
+        self.set_clock(stamp)
+        return self.sweep.command_begin()
+
+    def plan_at(self, stamp, *plt_issues):
+        self.begin_at(stamp)
+        self.list_every_feed(*plt_issues)
+        answer = self.sweep.command_plan()
+        self.sweep.command_fail("test: end the run here")
+        return answer
+
+    def test_each_listing_differs_a_minute_apart_while_the_cursor_holds(self):
+        first = reads(self.begin_at(self.START))
+        self.sweep.command_fail("plt read: boom")
+        second = reads(self.begin_at(self.MINUTE_LATER))
+        self.assertEqual(
+            set(first), {("LIST", "plt"), ("LIST", "assigned"), ("LIST", "created")}
+        )
+        for key in first:
+            self.assertNotEqual(first[key], second[key], key)
+
+    def test_listings_reach_back_to_or_before_the_cursor(self):
+        for stamp in (self.START, self.MINUTE_LATER, "2026-11-23T23:59:00.000Z"):
+            for inputs in reads(self.begin_at(stamp)).values():
+                self.assertLessEqual(inputs["updatedAt"], self.CURSOR)
+            self.sweep.command_fail("test: end the run here")
+
+    def test_listing_inputs_name_each_feed(self):
+        listings = reads(self.begin_at(self.START))
+        self.assertEqual(listings[("LIST", "plt")]["team"], "PLT")
+        self.assertEqual(listings[("LIST", "assigned")]["assignee"], RIVER)
+        self.assertEqual(listings[("LIST", "created")]["creator"], RIVER)
+        for inputs in listings.values():
+            self.assertEqual(inputs["fields"], ["id", "updatedAt", "url"])
+            self.assertEqual(inputs["limit"], 50)
+
+    def test_comment_reads_differ_a_minute_apart(self):
+        first = reads(self.plan_at(self.START, listed("PLT-7")))
+        second = reads(self.plan_at(self.MINUTE_LATER, listed("PLT-7")))
+        self.assertEqual(set(first), {("COMMENTS", "PLT-7")})
+        self.assertEqual(first[("COMMENTS", "PLT-7")]["issueId"], "PLT-7")
+        self.assertNotEqual(first, second)
+
+    def test_the_comment_limit_stays_between_90_and_100(self):
+        limits = {
+            reads(self.plan_at(f"2026-11-23T10:{minute:02d}:00.000Z", listed("PLT-7")))[
+                ("COMMENTS", "PLT-7")
+            ]["limit"]
+            for minute in range(30, 60)
+        }
+        self.assertEqual(limits, set(range(90, 101)))
+
+    def test_plan_skips_issues_the_earlier_bound_let_in(self):
+        self.begin_at(self.START)
+        self.list_every_feed(
+            listed("PLT-7", "2026-11-22T10:29:00.000Z"),
+            listed("PLT-8", "2026-11-22T10:31:00.000Z"),
+        )
+        self.assertEqual(first_line(self.sweep.command_plan()), "FETCH PLT-8")
 
 
 if __name__ == "__main__":
