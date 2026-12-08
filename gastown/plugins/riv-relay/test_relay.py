@@ -323,6 +323,30 @@ class SignatureAndEdits(RelayTest):
             ],
         )
 
+    def test_keys_stored_before_the_gateway_switch_do_not_relay_old_comments(self):
+        # Before list_comments, an edited comment was keyed by its edit time;
+        # an unedited one by a digest of its body. Neither may read as an edit.
+        body = "phagey: Use option A"
+        current = {
+            "updated_at": "2026-10-21T11:00:00.000Z",
+            "comments": [
+                {
+                    "id": "c1",
+                    "body": body,
+                    "created_at": "2026-10-21T10:59:00.000Z",
+                    "parent_id": None,
+                }
+            ],
+        }
+        for stored_key in ("2026-10-21T11:02:00.000Z", self.relay.digest(body)):
+            with self.subTest(stored_key=stored_key):
+                previous = {"comments": {"c1": stored_key}, "updated_at": "earlier"}
+                events, migrated = self.relay.diff_issue(
+                    current, previous, "2026-10-21T10:00:00.000Z"
+                )
+                self.assertEqual(events, [])
+                self.assertEqual(migrated["comments"]["c1"], self.relay.digest(body))
+
     def test_an_edit_says_linear_gives_no_edit_time(self):
         self.baseline(issue())
         self.run_once(
