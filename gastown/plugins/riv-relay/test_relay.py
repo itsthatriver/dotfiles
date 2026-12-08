@@ -649,14 +649,30 @@ class FetchCap(RelayTest):
         os.environ["RIV_RELAY_MAX_FETCH"] = str(value)
         self.env["RIV_RELAY_MAX_FETCH"] = str(value)
 
-    def test_check_asks_for_at_most_the_cap_oldest_change_first(self):
+    def test_check_asks_for_at_most_the_cap_newest_change_first(self):
         self.cap(2)
         lines = [
             "RIV-3 2026-10-21T12:00:00.000Z",
             "RIV-1 2026-10-21T10:00:00.000Z",
             "RIV-2 2026-10-21T11:00:00.000Z",
         ]
-        self.assertEqual(fetched(self.relay.command_check(lines)), ["RIV-1", "RIV-2"])
+        self.assertEqual(fetched(self.relay.command_check(lines)), ["RIV-3", "RIV-2"])
+
+    def test_the_issues_read_does_not_reach_back_over_the_deferred_backlog(self):
+        # list_issues returns newest first, so a read bounded by the batch's
+        # oldest change also returns every newer issue. Fetching the newest
+        # changes first keeps that window to the batch, however big the backlog.
+        self.cap(3)
+        hours = range(10)
+        lines = [f"RIV-{n} 2026-12-08T{10 + n:02d}:00:00.000Z" for n in hours]
+        answer = self.relay.command_check(lines)
+        self.assertEqual(fetched(answer), ["RIV-9", "RIV-8", "RIV-7"])
+        (issues_line,) = [
+            line for line in answer.splitlines() if line.startswith("ISSUES ")
+        ]
+        bound = json.loads(issues_line.removeprefix("ISSUES "))["updatedAt"]
+        newest_deferred = "2026-12-08T16:00:00Z"  # RIV-6, the newest issue left out
+        self.assertGreater(bound, newest_deferred)
 
     def test_deferred_issues_hold_the_cursor_and_relay_on_the_next_run(self):
         before = [
