@@ -777,6 +777,15 @@ def command_fail(reason: str) -> str:
 
 def main(argv: list[str]) -> int:
     command = argv[1] if len(argv) > 1 else ""
+    # Only begin may start without a lease. A missing lease anywhere else means
+    # an earlier step of this run already failed, released it and was counted.
+    if command in {"run", "fail"} and not RUN_LEASE.exists():
+        print(
+            f"phagey-sweep {command}: this run already failed and was counted; "
+            "see the earlier step's error",
+            file=sys.stderr,
+        )
+        return 1
     try:
         if command == "begin":
             print(command_begin())
