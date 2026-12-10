@@ -818,6 +818,20 @@ class Robustness(SweepTest):
         self.assertEqual(code, 1)
         self.assertEqual(self.state()["consecutive_failures"], 1)
 
+    def test_steps_after_a_failed_step_do_not_count_the_run_again(self):
+        # A rejected page fails the run and releases its lease. The dog may still
+        # call run or fail; those must not count the same run a second time, or
+        # one bad page reads as two failed runs and mails phagey early.
+        self.sweep.command_begin()
+        sys.stdin = __import__("io").StringIO("not json")
+        try:
+            self.sweep.main(["sweep.py", "ingest", "plt"])
+        finally:
+            sys.stdin = sys.__stdin__
+        self.assertEqual(self.sweep.main(["sweep.py", "run"]), 1)
+        self.assertEqual(self.sweep.main(["sweep.py", "fail", "dog gave up"]), 1)
+        self.assertEqual(self.state()["consecutive_failures"], 1)
+
 
 class CarryOver(SweepTest):
     """An issue the run couldn't read stays on a list the next run reads first,
