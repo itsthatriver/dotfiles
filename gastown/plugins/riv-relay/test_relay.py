@@ -482,6 +482,61 @@ class RenderingIsNotAnEdit(RelayTest):
         )
         self.assertEqual([event["kind"] for event in edited], ["edit"])
 
+    def snapshot(self, body, updated_at=None):
+        """An issue as read_snapshot returns it, with one comment, c1."""
+        found = {"id": "c1", "body": body, "created_at": self.WRITTEN}
+        found.update(parent_id=None, updated_at=updated_at)
+        return {"updated_at": "2026-10-21T11:00:00.000Z", "comments": [found]}
+
+    def second_read(self, first, second):
+        """The event kinds the second of two reads of c1 produces."""
+        cursor = "2026-10-21T10:00:00.000Z"
+        new, record = self.relay.diff_issue(self.snapshot(*first), None, cursor)
+        self.relay.settle(record, new[0])
+        events, _ = self.relay.diff_issue(self.snapshot(*second), record, cursor)
+        return [event["kind"] for event in events]
+
+    # Some renderings may not be known yet; "**bold**" stands in for one.
+    UNKNOWN_RENDERING = "phagey: **Bundle** PLT-4684"
+
+    def test_a_read_that_drops_updated_at_is_not_an_edit(self):
+        for body in (self.LINKED, self.UNKNOWN_RENDERING):
+            with self.subTest(body=body):
+                first = (self.PLAIN, self.WRITTEN)
+                self.assertEqual(self.second_read(first, (body, None)), [])
+
+    def test_a_read_that_regains_updated_at_is_not_an_edit(self):
+        for body in (self.LINKED, self.UNKNOWN_RENDERING):
+            with self.subTest(body=body):
+                first = (self.PLAIN, None)
+                self.assertEqual(self.second_read(first, (body, self.WRITTEN)), [])
+
+    def test_an_unknown_rendering_with_the_same_updated_at_is_not_an_edit(self):
+        first = (self.PLAIN, self.WRITTEN)
+        second = (self.UNKNOWN_RENDERING, self.WRITTEN)
+        self.assertEqual(self.second_read(first, second), [])
+
+    def test_without_updated_at_a_changed_link_outside_linear_is_an_edit(self):
+        old = "phagey: use the [runbook](https://example.com/old)"
+        new = "phagey: use the [runbook](https://example.com/new)"
+        self.assertEqual(self.second_read((old, None), (new, None)), ["edit"])
+
+    def test_a_new_updated_at_with_the_same_body_is_not_an_edit(self):
+        # Resolving a thread may move updatedAt without touching the body.
+        self.relayed_once()
+        resolved = comment(
+            "c1", self.LINKED, self.WRITTEN, updated_at="2026-10-21T11:30:00.000Z"
+        )
+        resolved["resolvedAt"] = "2026-10-21T11:30:00.000Z"
+        self.run_once(issue(updated_at="2026-10-21T11:30:00.000Z", comments=[resolved]))
+        self.assertEqual(len(self.mails()), 1)
+        self.assertEqual(
+            self.state()["issues"]["RIV-9"]["comments"]["c1"],
+            self.relay.comment_key(
+                {"body": self.LINKED, "updated_at": "2026-10-21T11:30:00.000Z"}
+            ),
+        )
+
     def stored_as_body_digest(self, body):
         """State as the relay kept it before this change: a digest of the body
         exactly as that read rendered it."""
@@ -499,6 +554,13 @@ class RenderingIsNotAnEdit(RelayTest):
             self.relay.comment_key({"body": self.LINKED, "updated_at": self.WRITTEN}),
         )
         self.read(self.PLAIN, "2026-10-21T13:00:00.000Z")
+        self.assertEqual(len(self.mails()), 1)
+
+    def test_a_resolve_after_the_last_read_over_a_stored_body_digest_is_silent(self):
+        self.relayed_once()
+        self.stored_as_body_digest(self.PLAIN)
+        moved = {"updated_at": "2026-10-21T11:30:00.000Z"}
+        self.read(self.PLAIN, "2026-10-21T11:30:00.000Z", **moved)
         self.assertEqual(len(self.mails()), 1)
 
     def test_an_edit_after_the_last_read_is_relayed_over_a_stored_body_digest(self):

@@ -174,9 +174,15 @@ Every other comment, and every label, state or description change, updates
 state and sends no mail. Comments signed `Δ Delta` are older agent posts and
 are skipped too.
 
-An edit is a comment whose `updatedAt` moved. `list_comments` renders the same
-unedited body differently from read to read (an issue mention as plain text or
-a markdown link, `*` or `-` bullets), so a changed body alone is not an edit.
+A comment counts as edited only when its `updatedAt` moved AND its body
+changed. Neither is enough alone: `list_comments` renders the same unedited
+body differently from read to read (an issue mention as plain text or as a
+markdown link to the issue, `*` or `-` bullets, escaping), and `updatedAt` may
+move for things that aren't edits, such as resolving the thread. Before
+comparing bodies, the relay drops only those renderings, so a changed link to
+anything other than a Linear issue still counts. A read without `updatedAt`
+compares bodies alone; a read that gains or loses `updatedAt` only replaces
+the stored key.
 
 Routing, first match wins: `@phagey` / `@gigi` in the comment (`phagey:` is not
 a mention), then a label `agent:<name>`, then an `Agent: monorepo/crew/<name>`
