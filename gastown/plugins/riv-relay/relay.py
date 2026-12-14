@@ -98,6 +98,15 @@ AGENT_PREFIX = re.compile(
 AGENT_LABEL = re.compile(r"^agent:([\w-]+)$")
 AGENT_FOOTER = re.compile(r"^\s*Agent:\s*`?([\w-]+/crew/[\w-]+)`?\s*$", re.MULTILINE)
 BEAD_FOOTER = re.compile(r"^\s*Bead:\s*`?(mo-[\w.-]+)`?", re.MULTILINE)
+# list_comments renders one unedited comment differently from read to read: an
+# issue mention as plain "PLT-4684" or as a markdown link to the issue, bullets
+# as "*" or "-", characters escaped or not. A body compared across reads drops
+# all three. Other links keep their target, so a corrected URL is an edit.
+ISSUE_MENTION_LINK = re.compile(
+    r"\[([^\]]*)\]\(https://linear\.app/[\w-]+/issue/[^)\s]*\)"
+)
+MARKDOWN_ESCAPE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!~>|])")
+BULLET = re.compile(r"^(\s*)[*+-](?=\s)", re.MULTILINE)
 
 
 class RelayError(Exception):
@@ -212,15 +221,65 @@ def addresses_an_agent(body: str) -> bool:
     return AGENT_PREFIX.match(body) is not None
 
 
+def comparable_body(body: str) -> str:
+    """The body without what list_comments renders inconsistently."""
+    text = MARKDOWN_ESCAPE.sub(r"\1", body)
+    text = ISSUE_MENTION_LINK.sub(r"\1", text)
+    text = BULLET.sub(r"\1-", text)
+    return " ".join(text.split())
+
+
 def comment_key(comment: dict) -> str:
-    return digest(comment.get("body", ""))
+    """The comment's updatedAt, when the read has it, and a digest of its body
+    minus what renders inconsistently: "updated:<updatedAt> body:<digest>", or
+    "body:<digest>" alone."""
+    body = f"body:{digest(comparable_body(comment.get('body', '')))}"
+    edited_at = comment.get("updated_at")
+    return f"updated:{edited_at} {body}" if edited_at else body
+
+
+def key_parts(key: str) -> dict:
+    return dict(part.split(":", 1) for part in key.split())
+
+
+def river_edited(known: str, comment: dict, previous: dict | None) -> bool:
+    """True when River edited the comment since the read that stored known.
+
+    The body has to differ. So does updatedAt, when both reads have it: Linear
+    moves it on every edit, and the body alone can't be trusted, since the
+    same unedited body comes back rendered differently across reads. Neither
+    alone is enough, because updatedAt may also move for things that aren't
+    edits, such as resolving the thread. A read that gains or loses updatedAt
+    can't show an edit, so it only replaces the key.
+    """
+    if is_legacy_key(known):
+        changed = known != digest(comment.get("body", ""))
+        return changed and edited_since_read(comment, previous)
+    before, after = key_parts(known), key_parts(comment_key(comment))
+    if before["body"] == after["body"]:
+        return False
+    if "updated" in before and "updated" in after:
+        return before["updated"] != after["updated"]
+    return "updated" not in before and "updated" not in after
 
 
 def is_legacy_key(key: str) -> bool:
-    """True for a key stored from the old Linear.GetIssue, which keyed an edited
-    comment by its edit time. list_comments has no edit time, so such a key
-    can't be compared with a digest of the body."""
-    return not re.fullmatch(r"[0-9a-f]{64}", key)
+    """True for a key stored before keys named their parts: a digest of the
+    body as one read rendered it, or the edit time the old Linear.GetIssue
+    gave. Such a key is replaced without mail unless the comment was edited
+    after the last read, or the first read after the switch would relay every
+    stored comment as an edit."""
+    return not key.startswith(("updated:", "body:"))
+
+
+def edited_since_read(comment: dict, previous: dict | None) -> bool:
+    """True when the comment's updatedAt is later than the issue's updatedAt at
+    the relay's last read, so River edited it after that read."""
+    edited_at = comment.get("updated_at")
+    last_read = previous and previous.get("updated_at")
+    return bool(edited_at and last_read) and parse_time(edited_at) > parse_time(
+        last_read
+    )
 
 
 def label_names(issue: dict) -> list[str]:
@@ -280,7 +339,8 @@ def build_mail(issue: dict, event: dict) -> dict:
     is_edit = event["kind"] == "edit"
 
     verb = "edited a comment" if is_edit else "commented"
-    # Only a new comment's lateness is knowable; Linear gives no edit time.
+    # Lateness counts from when River wrote the comment, which says nothing
+    # about when she edited it.
     late = None if is_edit else lateness(comment["created_at"])
     marker = f" ({late} late)" if late else ""
     subject = f"[{ident}] River {verb}{marker}: {one_line(comment['body'])}"
@@ -292,8 +352,8 @@ def build_mail(issue: dict, event: dict) -> dict:
         )
     if is_edit:
         lead.append(
-            "Linear gives no edit time, so this means the comment text differs from "
-            "the relay's last read; check the comment on Linear before acting."
+            "The comment changed after the relay's last read of it; "
+            "check the comment on Linear before acting."
         )
     lead += [comment_url(issue, comment["id"]), "", comment["body"]]
 
@@ -335,7 +395,7 @@ def diff_issue(
         if known == key:
             continue
         silent = (
-            (known is not None and is_legacy_key(known))
+            (known is not None and not river_edited(known, comment, previous))
             or is_agent_post(comment["body"])
             or not addresses_an_agent(comment["body"])
             or (known is None and first_sight and comment["created_at"] <= cursor)
@@ -574,6 +634,7 @@ def read_snapshot(ident: str) -> dict:
                     "id": comment["id"],
                     "body": comment.get("body") or "",
                     "created_at": comment["createdAt"],
+                    "updated_at": comment.get("updatedAt"),
                     "parent_id": comment.get("parentId"),
                 }
                 for comment in comments

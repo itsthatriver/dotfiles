@@ -60,13 +60,20 @@ FAKE_GT = textwrap.dedent(
 )
 
 
-def comment(comment_id, body, created_at="2026-10-21T10:00:00.000Z", parent_id=None):
-    """One comment as Linear.list_comments returns it."""
+def comment(
+    comment_id,
+    body,
+    created_at="2026-10-21T10:00:00.000Z",
+    parent_id=None,
+    updated_at=None,
+):
+    """One comment as Linear.list_comments returns it. Linear sets updatedAt
+    when the comment is written and again on every edit."""
     return {
         "id": comment_id,
         "body": body,
         "createdAt": created_at,
-        "updatedAt": created_at,
+        "updatedAt": updated_at or created_at,
         "parentId": parent_id,
         "resolvedAt": None,
         "quotedText": None,
@@ -272,7 +279,12 @@ class AddressedToAnAgent(RelayTest):
             issue(
                 updated_at="2026-10-21T11:05:00.000Z",
                 comments=[
-                    comment("c0", "phagey: ship it.", "2026-10-21T10:50:00.000Z")
+                    comment(
+                        "c0",
+                        "phagey: ship it.",
+                        "2026-10-21T10:50:00.000Z",
+                        updated_at="2026-10-21T11:05:00.000Z",
+                    )
                 ],
             )
         )
@@ -311,7 +323,12 @@ class SignatureAndEdits(RelayTest):
         edited = issue(
             updated_at="2026-10-21T11:05:00.000Z",
             comments=[
-                comment("c1", "phagey: Use option B", "2026-10-21T10:59:00.000Z")
+                comment(
+                    "c1",
+                    "phagey: Use option B",
+                    "2026-10-21T10:59:00.000Z",
+                    updated_at="2026-10-21T11:05:00.000Z",
+                )
             ],
         )
         self.run_once(edited)
@@ -325,7 +342,8 @@ class SignatureAndEdits(RelayTest):
 
     def test_keys_stored_before_the_gateway_switch_do_not_relay_old_comments(self):
         # Before list_comments, an edited comment was keyed by its edit time;
-        # an unedited one by a digest of its body. Neither may read as an edit.
+        # an unedited one by a digest of its body. Later, every comment was keyed
+        # by a digest of its body. None may read as an edit.
         body = "phagey: Use option A"
         current = {
             "updated_at": "2026-10-21T11:00:00.000Z",
@@ -345,9 +363,12 @@ class SignatureAndEdits(RelayTest):
                     current, previous, "2026-10-21T10:00:00.000Z"
                 )
                 self.assertEqual(events, [])
-                self.assertEqual(migrated["comments"]["c1"], self.relay.digest(body))
+                self.assertEqual(
+                    migrated["comments"]["c1"],
+                    self.relay.comment_key(current["comments"][0]),
+                )
 
-    def test_an_edit_says_linear_gives_no_edit_time(self):
+    def test_an_edit_says_to_check_linear_before_acting(self):
         self.baseline(issue())
         self.run_once(
             issue(
@@ -361,12 +382,17 @@ class SignatureAndEdits(RelayTest):
             issue(
                 updated_at="2026-10-21T11:05:00.000Z",
                 comments=[
-                    comment("c1", "phagey: Use option B", "2026-10-21T10:59:00.000Z")
+                    comment(
+                        "c1",
+                        "phagey: Use option B",
+                        "2026-10-21T10:59:00.000Z",
+                        updated_at="2026-10-21T11:05:00.000Z",
+                    )
                 ],
             )
         )
         edit_body = self.mails()[1]["stdin"]
-        self.assertIn("Linear gives no edit time", edit_body)
+        self.assertIn("changed after the relay's last read", edit_body)
         self.assertIn("check the comment on Linear before acting", edit_body)
 
     def test_subject_carries_the_first_60_characters_on_one_line(self):
@@ -384,6 +410,167 @@ class SignatureAndEdits(RelayTest):
                 "[RIV-9] River commented: "
                 + ("phagey: Line one line two " + "x" * 80)[:60]
             ],
+        )
+
+
+class RenderingIsNotAnEdit(RelayTest):
+    """list_comments renders the same unedited comment differently across reads
+    (an issue mention as plain text or as a markdown link, "*" or "-" bullets),
+    so only a new updatedAt marks an edit (RIV-203, 2026-12-14)."""
+
+    PLAIN = "phagey:\nBundle PLT-4684\n* D goes to Sterling\n* E needs review"
+    LINKED = (
+        "phagey:\nBundle [PLT-4684](https://linear.app/arcadedev/issue/PLT-4684/a-key)"
+        "\n- D goes to Sterling\n- E needs review"
+    )
+    WRITTEN = "2026-10-21T10:59:00.000Z"
+
+    def read(self, body, issue_updated_at, **edit):
+        self.run_once(
+            issue(
+                updated_at=issue_updated_at,
+                comments=[comment("c1", body, self.WRITTEN, **edit)],
+            )
+        )
+
+    def relayed_once(self):
+        self.baseline(issue())
+        self.read(self.PLAIN, "2026-10-21T11:00:00.000Z")
+        self.assertEqual(len(self.mails()), 1)
+
+    def test_a_rerendered_comment_with_the_same_updated_at_is_not_an_edit(self):
+        self.relayed_once()
+        self.read(self.LINKED, "2026-10-21T12:00:00.000Z")
+        self.read(self.PLAIN, "2026-10-21T13:00:00.000Z")
+        self.assertEqual(len(self.mails()), 1)
+
+    def test_a_new_updated_at_with_a_new_body_is_one_edit(self):
+        self.relayed_once()
+        edit = {"updated_at": "2026-10-21T11:30:00.000Z"}
+        self.read("phagey: Bundle nothing", "2026-10-21T11:30:00.000Z", **edit)
+        self.read("phagey: Bundle nothing", "2026-10-21T12:00:00.000Z", **edit)
+        self.assertEqual(
+            self.subjects()[1:],
+            ["[RIV-9] River edited a comment: phagey: Bundle nothing"],
+        )
+
+    def without_updated_at(self, body):
+        return {
+            "updated_at": "2026-10-21T11:00:00.000Z",
+            "comments": [
+                {
+                    "id": "c1",
+                    "body": body,
+                    "created_at": self.WRITTEN,
+                    "parent_id": None,
+                }
+            ],
+        }
+
+    def test_without_updated_at_only_a_change_beyond_rendering_is_an_edit(self):
+        cursor = "2026-10-21T10:00:00.000Z"
+        new, first = self.relay.diff_issue(
+            self.without_updated_at(self.PLAIN), None, cursor
+        )
+        self.relay.settle(first, new[0])
+        rerendered, _ = self.relay.diff_issue(
+            self.without_updated_at(self.LINKED), first, cursor
+        )
+        self.assertEqual(rerendered, [])
+        edited, _ = self.relay.diff_issue(
+            self.without_updated_at("phagey: Bundle nothing"), first, cursor
+        )
+        self.assertEqual([event["kind"] for event in edited], ["edit"])
+
+    def snapshot(self, body, updated_at=None):
+        """An issue as read_snapshot returns it, with one comment, c1."""
+        found = {"id": "c1", "body": body, "created_at": self.WRITTEN}
+        found.update(parent_id=None, updated_at=updated_at)
+        return {"updated_at": "2026-10-21T11:00:00.000Z", "comments": [found]}
+
+    def second_read(self, first, second):
+        """The event kinds the second of two reads of c1 produces."""
+        cursor = "2026-10-21T10:00:00.000Z"
+        new, record = self.relay.diff_issue(self.snapshot(*first), None, cursor)
+        self.relay.settle(record, new[0])
+        events, _ = self.relay.diff_issue(self.snapshot(*second), record, cursor)
+        return [event["kind"] for event in events]
+
+    # Some renderings may not be known yet; "**bold**" stands in for one.
+    UNKNOWN_RENDERING = "phagey: **Bundle** PLT-4684"
+
+    def test_a_read_that_drops_updated_at_is_not_an_edit(self):
+        for body in (self.LINKED, self.UNKNOWN_RENDERING):
+            with self.subTest(body=body):
+                first = (self.PLAIN, self.WRITTEN)
+                self.assertEqual(self.second_read(first, (body, None)), [])
+
+    def test_a_read_that_regains_updated_at_is_not_an_edit(self):
+        for body in (self.LINKED, self.UNKNOWN_RENDERING):
+            with self.subTest(body=body):
+                first = (self.PLAIN, None)
+                self.assertEqual(self.second_read(first, (body, self.WRITTEN)), [])
+
+    def test_an_unknown_rendering_with_the_same_updated_at_is_not_an_edit(self):
+        first = (self.PLAIN, self.WRITTEN)
+        second = (self.UNKNOWN_RENDERING, self.WRITTEN)
+        self.assertEqual(self.second_read(first, second), [])
+
+    def test_without_updated_at_a_changed_link_outside_linear_is_an_edit(self):
+        old = "phagey: use the [runbook](https://example.com/old)"
+        new = "phagey: use the [runbook](https://example.com/new)"
+        self.assertEqual(self.second_read((old, None), (new, None)), ["edit"])
+
+    def test_a_new_updated_at_with_the_same_body_is_not_an_edit(self):
+        # Resolving a thread may move updatedAt without touching the body.
+        self.relayed_once()
+        resolved = comment(
+            "c1", self.LINKED, self.WRITTEN, updated_at="2026-10-21T11:30:00.000Z"
+        )
+        resolved["resolvedAt"] = "2026-10-21T11:30:00.000Z"
+        self.run_once(issue(updated_at="2026-10-21T11:30:00.000Z", comments=[resolved]))
+        self.assertEqual(len(self.mails()), 1)
+        self.assertEqual(
+            self.state()["issues"]["RIV-9"]["comments"]["c1"],
+            self.relay.comment_key(
+                {"body": self.LINKED, "updated_at": "2026-10-21T11:30:00.000Z"}
+            ),
+        )
+
+    def stored_as_body_digest(self, body):
+        """State as the relay kept it before this change: a digest of the body
+        exactly as that read rendered it."""
+        state = self.state()
+        state["issues"]["RIV-9"]["comments"]["c1"] = self.relay.digest(body)
+        (self.home / "state.json").write_text(json.dumps(state))
+
+    def test_a_stored_body_digest_is_replaced_without_mail(self):
+        self.relayed_once()
+        self.stored_as_body_digest(self.PLAIN)
+        self.read(self.LINKED, "2026-10-21T12:00:00.000Z")
+        self.assertEqual(len(self.mails()), 1)
+        self.assertEqual(
+            self.state()["issues"]["RIV-9"]["comments"]["c1"],
+            self.relay.comment_key({"body": self.LINKED, "updated_at": self.WRITTEN}),
+        )
+        self.read(self.PLAIN, "2026-10-21T13:00:00.000Z")
+        self.assertEqual(len(self.mails()), 1)
+
+    def test_a_resolve_after_the_last_read_over_a_stored_body_digest_is_silent(self):
+        self.relayed_once()
+        self.stored_as_body_digest(self.PLAIN)
+        moved = {"updated_at": "2026-10-21T11:30:00.000Z"}
+        self.read(self.PLAIN, "2026-10-21T11:30:00.000Z", **moved)
+        self.assertEqual(len(self.mails()), 1)
+
+    def test_an_edit_after_the_last_read_is_relayed_over_a_stored_body_digest(self):
+        self.relayed_once()
+        self.stored_as_body_digest(self.PLAIN)
+        edit = {"updated_at": "2026-10-21T11:30:00.000Z"}
+        self.read("phagey: Bundle nothing", "2026-10-21T11:30:00.000Z", **edit)
+        self.assertEqual(
+            self.subjects()[1:],
+            ["[RIV-9] River edited a comment: phagey: Bundle nothing"],
         )
 
 
@@ -882,7 +1069,7 @@ class LateRelays(RelayTest):
         )
 
     def test_an_edit_of_an_old_comment_is_not_marked_late(self):
-        # Linear gives no edit time, so lateness from created_at would misread a fresh edit.
+        # Lateness counts from created_at, which would misread a fresh edit.
         self.relay_comment_written_at("2026-10-21T10:59:00.000Z")
         self.set_clock("2026-10-25T11:00:00.000Z")
         self.run_once(
@@ -890,7 +1077,10 @@ class LateRelays(RelayTest):
                 updated_at="2026-10-25T10:59:00.000Z",
                 comments=[
                     comment(
-                        "c1", "phagey: Actually, hold off", "2026-10-21T10:59:00.000Z"
+                        "c1",
+                        "phagey: Actually, hold off",
+                        "2026-10-21T10:59:00.000Z",
+                        updated_at="2026-10-25T10:59:00.000Z",
                     )
                 ],
             )
