@@ -174,6 +174,10 @@ Every other comment, and every label, state or description change, updates
 state and sends no mail. Comments signed `Δ Delta` are older agent posts and
 are skipped too.
 
+An edit is a comment whose `updatedAt` moved. `list_comments` renders the same
+unedited body differently from read to read (an issue mention as plain text or
+a markdown link, `*` or `-` bullets), so a changed body alone is not an edit.
+
 Routing, first match wins: `@phagey` / `@gigi` in the comment (`phagey:` is not
 a mention), then a label `agent:<name>`, then an `Agent: monorepo/crew/<name>`
 line in the description, then `monorepo/crew/phagey` (chief of staff, RIV-199
