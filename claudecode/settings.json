@@ -148,7 +148,7 @@
     "mcp-arcade-dev": {
       "url": "https://api.arcade.dev/mcp/gw_38UrRAZRyAXpNLoOEPYWlbvR0cM",
       "headers": {
-        "Authorization": "Bearer arc_proj1Fr3B1SwUGDysJxrZjJTsD7RPRzdGkNfSGiG2GXtTV3LQ0V4tcw",
+        "Authorization": "Bearer ${ARCADE_API_KEY}",
         "Arcade-User-ID": "jo@arcade.dev"
       }
     }
